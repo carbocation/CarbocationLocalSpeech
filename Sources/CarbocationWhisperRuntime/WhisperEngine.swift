@@ -515,7 +515,7 @@ public actor WhisperEngine: CarbocationLocalSpeech.SpeechTranscriber {
         let startupDiagnostics = outerVAD.diagnostics + Self.streamingDiagnostics(for: resolvedOptions)
         let normalizedAudioStream = AudioChunkStreams.resampling(
             audio,
-            toSampleRate: Double(WHISPER_SAMPLE_RATE),
+            toSampleRate: 16_000,
             channelCount: 1
         )
         return AsyncThrowingStream { continuation in
