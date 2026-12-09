@@ -140,7 +140,12 @@ public struct InstalledSpeechModel: Identifiable, Codable, Hashable, Sendable {
 
     public static func inferLanguageScope(from filename: String) -> SpeechLanguageScope {
         let lowercased = filename.lowercased()
-        if lowercased.contains(".en.") || lowercased.contains("-en.") || lowercased.contains("_en.") {
+        if lowercased.contains(".en.")
+            || lowercased.contains("-en.")
+            || lowercased.contains("_en.")
+            || lowercased.contains(".en-")
+            || lowercased.contains("-en-")
+            || lowercased.contains("_en-") {
             return .englishOnly
         }
         if lowercased.contains("distil-large-v2") {

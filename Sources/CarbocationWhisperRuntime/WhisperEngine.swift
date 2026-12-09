@@ -1258,7 +1258,9 @@ private extension WhisperEngine {
         for tokenIndex in 0..<count {
             let data = whisper_full_get_token_data(context, Int32(segmentIndex), Int32(tokenIndex))
             guard data.id < whisper_token_eot(context) else { continue }
-            guard data.t0 >= 0, data.t1 >= data.t0 else { continue }
+            let t0 = whisper_full_get_token_t0(context, Int32(segmentIndex), Int32(tokenIndex))
+            let t1 = whisper_full_get_token_t1(context, Int32(segmentIndex), Int32(tokenIndex))
+            guard t0 >= 0, t1 >= t0 else { continue }
 
             let textPointer = whisper_full_get_token_text(context, Int32(segmentIndex), Int32(tokenIndex))
             let text = textPointer.map { String(cString: $0) } ?? ""
@@ -1267,8 +1269,8 @@ private extension WhisperEngine {
 
             tokens.append(WhisperDecodedTokenPiece(
                 text: text,
-                startTime: whisperTimeToSeconds(data.t0),
-                endTime: whisperTimeToSeconds(data.t1),
+                startTime: whisperTimeToSeconds(t0),
+                endTime: whisperTimeToSeconds(t1),
                 confidence: Double(data.p)
             ))
         }

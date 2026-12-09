@@ -670,7 +670,18 @@ final class CarbocationLocalSpeechTests: XCTestCase {
     func testCuratedCatalogEntriesHaveDownloadURLs() throws {
         XCTAssertEqual(
             CuratedSpeechModelCatalog.all.map(\.id),
-            ["tiny.en", "small.en", "large-v2", "large-v3-turbo"]
+            [
+                "tiny.en",
+                "small.en",
+                "small.en-q8_0",
+                "small.en-q5_1",
+                "large-v2",
+                "large-v2-q8_0",
+                "large-v2-q5_0",
+                "large-v3-turbo",
+                "large-v3-turbo-q8_0",
+                "large-v3-turbo-q5_0"
+            ]
         )
         XCTAssertNil(CuratedSpeechModelCatalog.entry(id: "base.en"))
         XCTAssertNil(CuratedSpeechModelCatalog.entry(id: "medium.en"))
@@ -703,6 +714,17 @@ final class CarbocationLocalSpeechTests: XCTestCase {
         XCTAssertEqual(turbo.displayName, "Whisper large-v3 turbo (multilingual)")
         XCTAssertEqual(turbo.languageScope, .multilingual)
         XCTAssertEqual(turbo.recommendation, .bestLiveMultilingual)
+
+        let turboQ5 = try XCTUnwrap(CuratedSpeechModelCatalog.entry(id: "large-v3-turbo-q5_0"))
+        XCTAssertEqual(turboQ5.hfFilename, "ggml-large-v3-turbo-q5_0.bin")
+        XCTAssertEqual(turboQ5.languageScope, .multilingual)
+        XCTAssertLessThan(turboQ5.approxSizeBytes, turbo.approxSizeBytes)
+
+        let smallQ8 = try XCTUnwrap(CuratedSpeechModelCatalog.entry(id: "small.en-q8_0"))
+        XCTAssertEqual(smallQ8.hfFilename, "ggml-small.en-q8_0.bin")
+        XCTAssertEqual(smallQ8.languageScope, .englishOnly)
+        XCTAssertEqual(InstalledSpeechModel.inferLanguageScope(from: "ggml-small.en-q8_0.bin"), .englishOnly)
+        XCTAssertEqual(InstalledSpeechModel.inferLanguageScope(from: "ggml-small.en-q5_1.bin"), .englishOnly)
 
         let vad = CuratedSpeechModelCatalog.recommendedVADModel
         XCTAssertEqual(vad.hfRepo, "ggml-org/whisper-vad")

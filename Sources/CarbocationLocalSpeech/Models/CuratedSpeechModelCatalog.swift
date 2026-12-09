@@ -137,6 +137,28 @@ public enum CuratedSpeechModelCatalog {
             recommendation: .bestLiveEnglish
         ),
         CuratedSpeechModel(
+            id: "small.en-q8_0",
+            displayName: "Whisper small.en Q8_0 (English-only)",
+            subtitle: "8-bit quantized small.en (~45% smaller) with near-lossless accuracy.",
+            variant: "small.en-q8_0",
+            languageScope: .englishOnly,
+            approxSizeBytes: 264_477_561,
+            recommendedRAMGB: 4,
+            hfRepo: whisperCppRepo,
+            hfFilename: "ggml-small.en-q8_0.bin"
+        ),
+        CuratedSpeechModel(
+            id: "small.en-q5_1",
+            displayName: "Whisper small.en Q5_1 (English-only)",
+            subtitle: "Compact 5-bit quantized small.en (~60% smaller) for memory-constrained devices.",
+            variant: "small.en-q5_1",
+            languageScope: .englishOnly,
+            approxSizeBytes: 190_098_681,
+            recommendedRAMGB: 4,
+            hfRepo: whisperCppRepo,
+            hfFilename: "ggml-small.en-q5_1.bin"
+        ),
+        CuratedSpeechModel(
             id: "large-v2",
             displayName: "Whisper large-v2 (multilingual)",
             subtitle: "Recommended model for offline file and translation workflows.",
@@ -149,6 +171,28 @@ public enum CuratedSpeechModelCatalog {
             recommendation: .bestFile
         ),
         CuratedSpeechModel(
+            id: "large-v2-q8_0",
+            displayName: "Whisper large-v2 Q8_0 (multilingual)",
+            subtitle: "8-bit quantized large-v2 (~46% smaller) for offline file and translation workflows.",
+            variant: "large-v2-q8_0",
+            languageScope: .multilingual,
+            approxSizeBytes: 1_656_129_691,
+            recommendedRAMGB: 12,
+            hfRepo: whisperCppRepo,
+            hfFilename: "ggml-large-v2-q8_0.bin"
+        ),
+        CuratedSpeechModel(
+            id: "large-v2-q5_0",
+            displayName: "Whisper large-v2 Q5_0 (multilingual)",
+            subtitle: "5-bit quantized large-v2 (~65% smaller) fitting comfortably on 8 GB devices.",
+            variant: "large-v2-q5_0",
+            languageScope: .multilingual,
+            approxSizeBytes: 1_080_732_091,
+            recommendedRAMGB: 8,
+            hfRepo: whisperCppRepo,
+            hfFilename: "ggml-large-v2-q5_0.bin"
+        ),
+        CuratedSpeechModel(
             id: "large-v3-turbo",
             displayName: "Whisper large-v3 turbo (multilingual)",
             subtitle: "Recommended multilingual model for live streaming transcription.",
@@ -159,6 +203,28 @@ public enum CuratedSpeechModelCatalog {
             hfRepo: whisperCppRepo,
             hfFilename: "ggml-large-v3-turbo.bin",
             recommendation: .bestLiveMultilingual
+        ),
+        CuratedSpeechModel(
+            id: "large-v3-turbo-q8_0",
+            displayName: "Whisper large-v3 turbo Q8_0 (multilingual)",
+            subtitle: "8-bit quantized large-v3 turbo (~46% smaller) with minimal quality loss.",
+            variant: "large-v3-turbo-q8_0",
+            languageScope: .multilingual,
+            approxSizeBytes: 874_188_075,
+            recommendedRAMGB: 8,
+            hfRepo: whisperCppRepo,
+            hfFilename: "ggml-large-v3-turbo-q8_0.bin"
+        ),
+        CuratedSpeechModel(
+            id: "large-v3-turbo-q5_0",
+            displayName: "Whisper large-v3 turbo Q5_0 (multilingual)",
+            subtitle: "Compact 5-bit quantized large-v3 turbo (~65% smaller) for iPhone and 8 GB Macs.",
+            variant: "large-v3-turbo-q5_0",
+            languageScope: .multilingual,
+            approxSizeBytes: 574_041_195,
+            recommendedRAMGB: 8,
+            hfRepo: whisperCppRepo,
+            hfFilename: "ggml-large-v3-turbo-q5_0.bin"
         )
     ]
 
