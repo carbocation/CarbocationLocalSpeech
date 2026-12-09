@@ -513,10 +513,15 @@ public actor WhisperEngine: CarbocationLocalSpeech.SpeechTranscriber {
             options: resolvedOptions
         )
         let startupDiagnostics = outerVAD.diagnostics + Self.streamingDiagnostics(for: resolvedOptions)
+        let normalizedAudioStream = AudioChunkStreams.resampling(
+            audio,
+            toSampleRate: Double(WHISPER_SAMPLE_RATE),
+            channelCount: 1
+        )
         return AsyncThrowingStream { continuation in
             let task = Task {
                 let pipelineStream = SpeechChunkStreamingPipeline.stream(
-                    audio: audio,
+                    audio: normalizedAudioStream,
                     backend: loadedInfo.backend,
                     options: resolvedOptions,
                     transcribeTimedResult: { emitted, transcriptionOptions in

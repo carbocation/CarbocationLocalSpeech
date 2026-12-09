@@ -413,8 +413,26 @@ public actor FluidAudioStreamingSpeakerDiarizer: CarbocationLocalSpeech.Streamin
         session: FluidAudioStreamingDiarizerSession
     ) async throws {
         let diarizer = session.diarizer
+        let resampler = diarizer.targetSampleRate.flatMap { rate in
+            rate > 0 ? StreamingAudioResampler(targetSampleRate: Double(rate), targetChannelCount: 1) : nil
+        }
         var baseTime: TimeInterval?
         var recoveryGeneration = 0
+
+        func emitSnapshotIfNeeded(baseTime currentBaseTime: TimeInterval, tentative: Bool) {
+            let snapshot = Self.mapSnapshot(
+                finalizedSegments: Self.finalizedSegments(from: diarizer.timeline),
+                tentativeSegments: tentative ? Self.tentativeSegments(from: diarizer.timeline) : [],
+                baseTime: currentBaseTime,
+                options: options,
+                backend: session.backend,
+                displayName: session.displayName,
+                speakerNamespace: Self.speakerNamespace(forRecoveryGeneration: recoveryGeneration)
+            )
+            if snapshot.hasTurns {
+                continuation.yield(snapshot)
+            }
+        }
 
         do {
             diarizer.reset()
@@ -422,6 +440,7 @@ public actor FluidAudioStreamingSpeakerDiarizer: CarbocationLocalSpeech.Streamin
                 try Task.checkCancellation()
 
                 if chunk.recoveryEvent != nil {
+                    resampler?.reset()
                     diarizer.reset()
                     baseTime = chunk.startTime
                     recoveryGeneration += 1
@@ -430,36 +449,36 @@ public actor FluidAudioStreamingSpeakerDiarizer: CarbocationLocalSpeech.Streamin
                 }
 
                 guard let currentBaseTime = baseTime else { continue }
-                if try diarizer.process(samples: chunk.samples, sourceSampleRate: chunk.sampleRate) != nil {
-                    let snapshot = Self.mapSnapshot(
-                        finalizedSegments: Self.finalizedSegments(from: diarizer.timeline),
-                        tentativeSegments: Self.tentativeSegments(from: diarizer.timeline),
-                        baseTime: currentBaseTime,
-                        options: options,
-                        backend: session.backend,
-                        displayName: session.displayName,
-                        speakerNamespace: Self.speakerNamespace(forRecoveryGeneration: recoveryGeneration)
+                let normalizedChunk: AudioChunk
+                if let resampler {
+                    normalizedChunk = try resampler.process(chunk)
+                } else if chunk.channelCount > 1 {
+                    normalizedChunk = try StreamingAudioResampler.convertOneShot(
+                        chunk,
+                        targetSampleRate: chunk.sampleRate,
+                        targetChannelCount: 1
                     )
-                    if snapshot.hasTurns {
-                        continuation.yield(snapshot)
-                    }
+                } else {
+                    normalizedChunk = chunk
+                }
+                guard !normalizedChunk.samples.isEmpty else { continue }
+
+                if try diarizer.process(
+                    samples: normalizedChunk.samples,
+                    sourceSampleRate: normalizedChunk.sampleRate
+                ) != nil {
+                    emitSnapshotIfNeeded(baseTime: currentBaseTime, tentative: true)
                 }
             }
 
             if let currentBaseTime = baseTime {
-                _ = try diarizer.finalizeSession()
-                let snapshot = Self.mapSnapshot(
-                    finalizedSegments: Self.finalizedSegments(from: diarizer.timeline),
-                    tentativeSegments: [],
-                    baseTime: currentBaseTime,
-                    options: options,
-                    backend: session.backend,
-                    displayName: session.displayName,
-                    speakerNamespace: Self.speakerNamespace(forRecoveryGeneration: recoveryGeneration)
-                )
-                if snapshot.hasTurns {
-                    continuation.yield(snapshot)
+                if let tail = try resampler?.flush(), !tail.samples.isEmpty {
+                    if try diarizer.process(samples: tail.samples, sourceSampleRate: tail.sampleRate) != nil {
+                        emitSnapshotIfNeeded(baseTime: currentBaseTime, tentative: true)
+                    }
                 }
+                _ = try diarizer.finalizeSession()
+                emitSnapshotIfNeeded(baseTime: currentBaseTime, tentative: false)
             }
         } catch let error as FluidAudioStreamingSpeakerDiarizerError {
             throw error

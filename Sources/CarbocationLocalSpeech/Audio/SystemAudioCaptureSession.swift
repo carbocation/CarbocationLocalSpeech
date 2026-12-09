@@ -4,6 +4,12 @@ import Foundation
 import AudioToolbox
 import CoreAudio
 import Darwin
+import OSLog
+
+private let systemAudioCaptureLog = Logger(
+    subsystem: "com.carbocation.CarbocationLocalSpeech",
+    category: "SystemAudioCapture"
+)
 
 @available(macOS 15.0, *)
 public struct SystemAudioCaptureOptions: Hashable, Sendable {
@@ -56,87 +62,487 @@ public enum SystemAudioCaptureError: Error, LocalizedError, Sendable {
 }
 #if CARBOCATION_HAS_SYSTEM_AUDIO_TAPS
 @available(macOS 15.0, *)
+private final class LockedAudioChunkAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var accumulator: AudioChunkAccumulator
+
+    init(targetFrameDuration: TimeInterval) {
+        self.accumulator = AudioChunkAccumulator(targetFrameDuration: targetFrameDuration)
+    }
+
+    func append(_ chunk: AudioChunk) -> [AudioChunk] {
+        lock.lock()
+        defer { lock.unlock() }
+        return accumulator.append(chunk)
+    }
+
+    func flush() -> AudioChunk? {
+        lock.lock()
+        defer { lock.unlock() }
+        return accumulator.flush()
+    }
+}
+
+@available(macOS 15.0, *)
+private struct CoreAudioPropertyListenerRegistration: @unchecked Sendable {
+    let objectID: AudioObjectID
+    var address: AudioObjectPropertyAddress
+    let queue: DispatchQueue
+    let block: AudioObjectPropertyListenerBlock
+
+    func remove() {
+        var mutableAddress = address
+        _ = AudioObjectRemovePropertyListenerBlock(objectID, &mutableAddress, queue, block)
+    }
+}
+
+@available(macOS 15.0, *)
 public final class SystemAudioCaptureSession: AudioCapturing, @unchecked Sendable {
+    private enum CaptureLifecycleState {
+        case idle
+        case starting
+        case running
+        case recovering
+        case stopping
+        case failed
+    }
+
+    private struct RecoveryAttempt {
+        var configuration: AudioCaptureConfiguration
+        var reason: AudioCaptureRecoveryReason
+        var startedAt: CaptureMonotonicTimestamp
+        var attemptCount: Int
+    }
+
     private let options: SystemAudioCaptureOptions
     private let lock = NSLock()
     private let stopQueue = DispatchQueue(
         label: "CarbocationLocalSpeech.SystemAudioCaptureSession.stop",
         qos: .userInitiated
     )
+    private let listenerQueue = DispatchQueue(
+        label: "CarbocationLocalSpeech.SystemAudioCaptureSession.listeners",
+        qos: .userInitiated
+    )
+
+    private var lifecycleState: CaptureLifecycleState = .idle
+    private var sessionGeneration: UInt64 = 0
+    private var tapGeneration: UInt64 = 0
     private var state: SystemAudioCaptureState?
-    private var continuation: AsyncThrowingStream<AudioChunk, Error>.Continuation?
+    private var buffer: CaptureChunkBuffer?
+    private var timing: CaptureTiming?
+    private var activeConfiguration: AudioCaptureConfiguration?
+    private var recoveryTask: Task<Void, Never>?
+    private var pendingRecoveryReason: AudioCaptureRecoveryReason?
+    private var recoveryStartedAt: CaptureMonotonicTimestamp?
+    private var consecutiveRecoveryAttempts = 0
 
     public init(options: SystemAudioCaptureOptions = SystemAudioCaptureOptions()) {
         self.options = options
     }
 
     public func start(configuration: AudioCaptureConfiguration = AudioCaptureConfiguration()) -> AsyncThrowingStream<AudioChunk, Error> {
-        AsyncThrowingStream(bufferingPolicy: .bufferingNewest(8)) { continuation in
-            stop()
+        stop()
+        let buffer = CaptureChunkBuffer(
+            label: "CarbocationLocalSpeech.SystemAudioCaptureSession.drain",
+            maximumBufferedDuration: configuration.resilience.retainedBufferDuration
+        )
+        let sessionGeneration = beginSession(configuration: configuration, buffer: buffer)
 
-            lock.lock()
-            self.continuation = continuation
-            lock.unlock()
-
+        let startTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
             do {
-                let state = try Self.makeStartedState(
-                    options: options,
+                try Task.checkCancellation()
+                _ = try startTap(
                     configuration: configuration,
-                    continuation: continuation
+                    sessionGeneration: sessionGeneration,
+                    recoveryContext: nil
                 )
-                lock.lock()
-                self.state = state
-                lock.unlock()
             } catch {
-                clear()
-                continuation.finish(throwing: error)
+                failSession(sessionGeneration: sessionGeneration, error: error)
             }
+        }
 
-            continuation.onTermination = { [weak self] _ in
-                self?.stop()
-            }
+        return buffer.makeStream { [weak self] in
+            startTask.cancel()
+            self?.stop(sessionGeneration: sessionGeneration)
         }
     }
 
     public func stop() {
+        stop(sessionGeneration: nil)
+    }
+
+    private func beginSession(
+        configuration: AudioCaptureConfiguration,
+        buffer: CaptureChunkBuffer
+    ) -> UInt64 {
         lock.lock()
-        let state = state
-        self.state = nil
-        let continuation = continuation
-        self.continuation = nil
+        sessionGeneration &+= 1
+        tapGeneration &+= 1
+        let generation = sessionGeneration
+        lifecycleState = .starting
+        self.buffer = buffer
+        self.timing = CaptureTiming()
+        activeConfiguration = configuration
+        pendingRecoveryReason = nil
+        recoveryStartedAt = nil
+        consecutiveRecoveryAttempts = 0
         lock.unlock()
 
-        continuation?.finish()
+        systemAudioCaptureLog.info("Starting system audio capture session generation=\(generation, privacy: .public)")
+        return generation
+    }
+
+    private func startTap(
+        configuration: AudioCaptureConfiguration,
+        sessionGeneration: UInt64,
+        recoveryContext: CaptureRecoveryMarker.Context?
+    ) throws -> Bool {
+        guard let resources = reserveTapStart(for: sessionGeneration) else {
+            throw CancellationError()
+        }
+
+        let tapGeneration = resources.tapGeneration
+        let buffer = resources.buffer
+        let timing = resources.timing
+        let newState = try makeStartedState(
+            options: options,
+            configuration: configuration,
+            sessionGeneration: sessionGeneration,
+            tapGeneration: tapGeneration,
+            buffer: buffer,
+            timing: timing,
+            recoveryContext: recoveryContext
+        )
+
+        guard activateState(
+            newState,
+            sessionGeneration: sessionGeneration,
+            tapGeneration: tapGeneration
+        ) else {
+            stopState(newState, flushTo: nil)
+            return false
+        }
+
+        if let recoveryContext {
+            systemAudioCaptureLog.info(
+                "Recovered system audio capture reason=\(recoveryContext.reason.rawValue, privacy: .public) attempt=\(recoveryContext.attemptCount, privacy: .public)"
+            )
+        }
+        return true
+    }
+
+    private func stop(sessionGeneration expectedGeneration: UInt64?) {
+        lock.lock()
+        if let expectedGeneration, self.sessionGeneration != expectedGeneration {
+            lock.unlock()
+            return
+        }
+        sessionGeneration &+= 1
+        tapGeneration &+= 1
+        lifecycleState = .stopping
+        let state = state
+        self.state = nil
+        let buffer = buffer
+        self.buffer = nil
+        timing = nil
+        activeConfiguration = nil
+        pendingRecoveryReason = nil
+        recoveryStartedAt = nil
+        consecutiveRecoveryAttempts = 0
+        let recoveryTask = recoveryTask
+        self.recoveryTask = nil
+        lifecycleState = .idle
+        lock.unlock()
+
+        recoveryTask?.cancel()
 
         if let state {
             stopQueue.async {
-                state.stop()
+                state.stop(flushingInto: buffer)
+                buffer?.finish()
             }
+        } else {
+            buffer?.finish()
         }
     }
 
-    private func clear() {
+    private func reserveTapStart(
+        for sessionGeneration: UInt64
+    ) -> (tapGeneration: UInt64, buffer: CaptureChunkBuffer, timing: CaptureTiming)? {
         lock.lock()
+        defer { lock.unlock() }
+        guard self.sessionGeneration == sessionGeneration,
+              lifecycleState != .stopping,
+              lifecycleState != .failed,
+              let buffer,
+              let timing
+        else {
+            return nil
+        }
+        tapGeneration &+= 1
+        return (tapGeneration, buffer, timing)
+    }
+
+    private func activateState(
+        _ newState: SystemAudioCaptureState,
+        sessionGeneration: UInt64,
+        tapGeneration: UInt64
+    ) -> Bool {
+        lock.lock()
+        guard self.sessionGeneration == sessionGeneration,
+              self.tapGeneration == tapGeneration,
+              lifecycleState != .stopping,
+              lifecycleState != .failed
+        else {
+            lock.unlock()
+            return false
+        }
+
+        let oldState = state
+        state = newState
+        lifecycleState = .running
+        pendingRecoveryReason = nil
+        recoveryStartedAt = nil
+        consecutiveRecoveryAttempts = 0
+        lock.unlock()
+
+        if let oldState, oldState !== newState {
+            stopState(oldState, flushTo: nil)
+        }
+        return true
+    }
+
+    private func isCurrentTap(sessionGeneration: UInt64, tapGeneration: UInt64) -> Bool {
+        lock.lock()
+        let isCurrent = self.sessionGeneration == sessionGeneration
+            && self.tapGeneration == tapGeneration
+            && lifecycleState != .stopping
+            && lifecycleState != .failed
+        lock.unlock()
+        return isCurrent
+    }
+
+    private func handleRecoveryTrigger(
+        reason: AudioCaptureRecoveryReason,
+        sessionGeneration: UInt64,
+        tapGeneration: UInt64
+    ) {
+        let shouldSchedule = detachTapForRecovery(
+            reason: reason,
+            sessionGeneration: sessionGeneration,
+            tapGeneration: tapGeneration
+        )
+        guard shouldSchedule else { return }
+
+        systemAudioCaptureLog.info("Scheduling system audio capture recovery reason=\(reason.rawValue, privacy: .public)")
+        scheduleRecovery(sessionGeneration: sessionGeneration)
+    }
+
+    private func detachTapForRecovery(
+        reason: AudioCaptureRecoveryReason,
+        sessionGeneration: UInt64,
+        tapGeneration: UInt64
+    ) -> Bool {
+        lock.lock()
+        guard self.sessionGeneration == sessionGeneration,
+              self.tapGeneration == tapGeneration,
+              lifecycleState != .idle,
+              lifecycleState != .stopping,
+              lifecycleState != .failed,
+              let configuration = activeConfiguration
+        else {
+            lock.unlock()
+            return false
+        }
+
+        guard configuration.resilience.isEnabled else {
+            lock.unlock()
+            failSession(
+                sessionGeneration: sessionGeneration,
+                error: AudioCaptureError.recoveryAttemptsExhausted("Recovery is disabled.")
+            )
+            return false
+        }
+
+        lifecycleState = .recovering
+        self.tapGeneration &+= 1
+        pendingRecoveryReason = reason
+        if recoveryStartedAt == nil {
+            recoveryStartedAt = .now()
+        }
+        let oldState = state
         state = nil
-        continuation = nil
+        let activeBuffer = buffer
+        lock.unlock()
+
+        if let oldState {
+            stopState(oldState, flushTo: activeBuffer)
+        }
+        return true
+    }
+
+    private func scheduleRecovery(sessionGeneration: UInt64) {
+        lock.lock()
+        guard self.sessionGeneration == sessionGeneration,
+              let configuration = activeConfiguration,
+              lifecycleState != .stopping,
+              lifecycleState != .failed
+        else {
+            lock.unlock()
+            return
+        }
+        recoveryTask?.cancel()
+        let debounce = configuration.resilience.recoveryDebounceDuration
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            await self.runRecovery(sessionGeneration: sessionGeneration, debounce: debounce)
+        }
+        recoveryTask = task
         lock.unlock()
     }
 
-    private static func makeStartedState(
+    private func runRecovery(sessionGeneration: UInt64, debounce: TimeInterval) async {
+        do {
+            try await sleep(seconds: debounce)
+
+            while !Task.isCancelled {
+                guard let attempt = nextRecoveryAttempt(sessionGeneration: sessionGeneration) else {
+                    return
+                }
+
+                do {
+                    _ = try startTap(
+                        configuration: attempt.configuration,
+                        sessionGeneration: sessionGeneration,
+                        recoveryContext: CaptureRecoveryMarker.Context(
+                            reason: attempt.reason,
+                            attemptCount: attempt.attemptCount,
+                            startedAt: attempt.startedAt,
+                            message: "recovered"
+                        )
+                    )
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    systemAudioCaptureLog.error(
+                        "System audio capture recovery attempt \(attempt.attemptCount, privacy: .public) failed: \(error.localizedDescription, privacy: .public)"
+                    )
+                    if attempt.attemptCount >= attempt.configuration.resilience.maximumConsecutiveRecoveryAttempts {
+                        failSession(
+                            sessionGeneration: sessionGeneration,
+                            error: AudioCaptureError.recoveryAttemptsExhausted(error.localizedDescription)
+                        )
+                        return
+                    }
+                    try await sleep(seconds: attempt.configuration.resilience.retryDelay(afterFailedAttempt: attempt.attemptCount))
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            failSession(sessionGeneration: sessionGeneration, error: error)
+        }
+    }
+
+    private func nextRecoveryAttempt(sessionGeneration: UInt64) -> RecoveryAttempt? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard self.sessionGeneration == sessionGeneration,
+              lifecycleState != .stopping,
+              lifecycleState != .failed,
+              let configuration = activeConfiguration,
+              timing != nil
+        else {
+            return nil
+        }
+
+        lifecycleState = .recovering
+        consecutiveRecoveryAttempts += 1
+        let startedAt = recoveryStartedAt ?? .now()
+        recoveryStartedAt = startedAt
+        return RecoveryAttempt(
+            configuration: configuration,
+            reason: pendingRecoveryReason ?? .routeChanged,
+            startedAt: startedAt,
+            attemptCount: consecutiveRecoveryAttempts
+        )
+    }
+
+    private func failSession(sessionGeneration: UInt64, error: Error) {
+        lock.lock()
+        guard self.sessionGeneration == sessionGeneration,
+              lifecycleState != .idle,
+              lifecycleState != .stopping,
+              lifecycleState != .failed
+        else {
+            lock.unlock()
+            return
+        }
+
+        lifecycleState = .failed
+        tapGeneration &+= 1
+        let state = state
+        self.state = nil
+        let buffer = buffer
+        self.buffer = nil
+        timing = nil
+        activeConfiguration = nil
+        pendingRecoveryReason = nil
+        recoveryStartedAt = nil
+        consecutiveRecoveryAttempts = 0
+        let recoveryTask = recoveryTask
+        self.recoveryTask = nil
+        lifecycleState = .idle
+        lock.unlock()
+
+        recoveryTask?.cancel()
+        if let state {
+            stopQueue.async {
+                state.stop(flushingInto: nil)
+                buffer?.finish(throwing: error)
+            }
+        } else {
+            buffer?.finish(throwing: error)
+        }
+    }
+
+    private func stopState(_ state: SystemAudioCaptureState, flushTo buffer: CaptureChunkBuffer?) {
+        stopQueue.async {
+            state.stop(flushingInto: buffer)
+        }
+    }
+
+    private func sleep(seconds: TimeInterval) async throws {
+        let nanoseconds = UInt64(max(0, seconds) * 1_000_000_000)
+        try await Task.sleep(nanoseconds: nanoseconds)
+    }
+
+    private func makeStartedState(
         options: SystemAudioCaptureOptions,
         configuration: AudioCaptureConfiguration,
-        continuation: AsyncThrowingStream<AudioChunk, Error>.Continuation
+        sessionGeneration: UInt64,
+        tapGeneration: UInt64,
+        buffer: CaptureChunkBuffer,
+        timing: CaptureTiming,
+        recoveryContext: CaptureRecoveryMarker.Context?
     ) throws -> SystemAudioCaptureState {
-        let processTap = try makeProcessTap(options: options, configuration: configuration)
+        let processTap = try Self.makeProcessTap(options: options, configuration: configuration)
         var aggregateDevice: AudioHardwareAggregateDevice?
         do {
-            let device = try makeAggregateDevice(for: processTap, options: options)
+            let device = try Self.makeAggregateDevice(for: processTap, options: options)
             aggregateDevice = device
             return try makeStartedIOProc(
                 aggregateDevice: device,
                 processTap: processTap,
                 configuration: configuration,
-                continuation: continuation
+                sessionGeneration: sessionGeneration,
+                tapGeneration: tapGeneration,
+                buffer: buffer,
+                timing: timing,
+                recoveryContext: recoveryContext
             )
         } catch {
             if let aggregateDevice {
@@ -198,38 +604,59 @@ public final class SystemAudioCaptureSession: AudioCapturing, @unchecked Sendabl
         return device
     }
 
-    private static func makeStartedIOProc(
+    private func makeStartedIOProc(
         aggregateDevice: AudioHardwareAggregateDevice,
         processTap: AudioHardwareTap,
         configuration: AudioCaptureConfiguration,
-        continuation: AsyncThrowingStream<AudioChunk, Error>.Continuation
+        sessionGeneration: UInt64,
+        tapGeneration: UInt64,
+        buffer: CaptureChunkBuffer,
+        timing: CaptureTiming,
+        recoveryContext: CaptureRecoveryMarker.Context?
     ) throws -> SystemAudioCaptureState {
         let targetChannelCount = max(1, configuration.preferredChannelCount)
-        let format = try processTapFormat(for: processTap)
-        let timing = CaptureTiming()
+        let format = try Self.processTapFormat(for: processTap)
+        let accumulator = LockedAudioChunkAccumulator(targetFrameDuration: configuration.frameDuration)
+        let recoveryMarker = CaptureRecoveryMarker(context: recoveryContext, timing: timing)
         let callbackQueue = DispatchQueue(
             label: "CarbocationLocalSpeech.SystemAudioCaptureSession.io",
             qos: .userInitiated
         )
         var ioProcID: AudioDeviceIOProcID?
 
-        let createStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateDevice.id, callbackQueue) { _, inputData, _, _, _ in
-            guard let chunk = AudioChunk(
-                audioBufferList: inputData,
-                format: format,
-                targetChannelCount: targetChannelCount,
-                timing: timing
-            ) else {
+        let createStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateDevice.id, callbackQueue) { [weak self] _, inputData, _, _, _ in
+            guard let self,
+                  self.isCurrentTap(sessionGeneration: sessionGeneration, tapGeneration: tapGeneration),
+                  let rawChunk = AudioChunk(
+                    audioBufferList: inputData,
+                    format: format,
+                    targetChannelCount: targetChannelCount,
+                    timing: timing,
+                    recoveryMarker: recoveryMarker
+                  )
+            else {
                 return
             }
-            continuation.yield(chunk)
+            for emitted in accumulator.append(rawChunk) {
+                buffer.enqueue(emitted)
+            }
         }
         guard createStatus == noErr, let ioProcID else {
             throw SystemAudioCaptureError.ioProcCreationFailed(createStatus)
         }
 
+        let listeners = installRecoveryListeners(
+            aggregateDeviceID: aggregateDevice.id,
+            processTapID: processTap.id,
+            sessionGeneration: sessionGeneration,
+            tapGeneration: tapGeneration
+        )
+
         let startStatus = AudioDeviceStart(aggregateDevice.id, ioProcID)
         guard startStatus == noErr else {
+            for listener in listeners {
+                listener.remove()
+            }
             AudioDeviceDestroyIOProcID(aggregateDevice.id, ioProcID)
             throw SystemAudioCaptureError.deviceStartFailed(startStatus)
         }
@@ -237,8 +664,114 @@ public final class SystemAudioCaptureSession: AudioCapturing, @unchecked Sendabl
         return SystemAudioCaptureState(
             aggregateDevice: aggregateDevice,
             processTap: processTap,
-            ioProcID: ioProcID
+            ioProcID: ioProcID,
+            accumulator: accumulator,
+            listeners: listeners
         )
+    }
+
+    private func installRecoveryListeners(
+        aggregateDeviceID: AudioObjectID,
+        processTapID: AudioObjectID,
+        sessionGeneration: UInt64,
+        tapGeneration: UInt64
+    ) -> [CoreAudioPropertyListenerRegistration] {
+        var registrations: [CoreAudioPropertyListenerRegistration] = []
+
+        var defaultOutputAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let defaultOutputBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleRecoveryTrigger(
+                reason: .routeChanged,
+                sessionGeneration: sessionGeneration,
+                tapGeneration: tapGeneration
+            )
+        }
+        if AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultOutputAddress,
+            listenerQueue,
+            defaultOutputBlock
+        ) == noErr {
+            registrations.append(CoreAudioPropertyListenerRegistration(
+                objectID: AudioObjectID(kAudioObjectSystemObject),
+                address: defaultOutputAddress,
+                queue: listenerQueue,
+                block: defaultOutputBlock
+            ))
+        }
+
+        var deviceAliveAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let deviceAliveBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            if !Self.deviceIsAlive(aggregateDeviceID) {
+                self.handleRecoveryTrigger(
+                    reason: .engineConfigurationChanged,
+                    sessionGeneration: sessionGeneration,
+                    tapGeneration: tapGeneration
+                )
+            }
+        }
+        if AudioObjectAddPropertyListenerBlock(
+            aggregateDeviceID,
+            &deviceAliveAddress,
+            listenerQueue,
+            deviceAliveBlock
+        ) == noErr {
+            registrations.append(CoreAudioPropertyListenerRegistration(
+                objectID: aggregateDeviceID,
+                address: deviceAliveAddress,
+                queue: listenerQueue,
+                block: deviceAliveBlock
+            ))
+        }
+
+        var tapFormatAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let tapFormatBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleRecoveryTrigger(
+                reason: .engineConfigurationChanged,
+                sessionGeneration: sessionGeneration,
+                tapGeneration: tapGeneration
+            )
+        }
+        if AudioObjectAddPropertyListenerBlock(
+            processTapID,
+            &tapFormatAddress,
+            listenerQueue,
+            tapFormatBlock
+        ) == noErr {
+            registrations.append(CoreAudioPropertyListenerRegistration(
+                objectID: processTapID,
+                address: tapFormatAddress,
+                queue: listenerQueue,
+                block: tapFormatBlock
+            ))
+        }
+
+        return registrations
+    }
+
+    private static func deviceIsAlive(_ deviceID: AudioObjectID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var isAlive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &isAlive)
+        return status == noErr && isAlive != 0
     }
 
     private static func processTapFormat(for tap: AudioHardwareTap) throws -> AudioStreamBasicDescription {
@@ -271,20 +804,32 @@ private final class SystemAudioCaptureState: @unchecked Sendable {
     private let aggregateDevice: AudioHardwareAggregateDevice
     private let processTap: AudioHardwareTap
     private let ioProcID: AudioDeviceIOProcID
+    private let accumulator: LockedAudioChunkAccumulator
+    private let listeners: [CoreAudioPropertyListenerRegistration]
 
     init(
         aggregateDevice: AudioHardwareAggregateDevice,
         processTap: AudioHardwareTap,
-        ioProcID: AudioDeviceIOProcID
+        ioProcID: AudioDeviceIOProcID,
+        accumulator: LockedAudioChunkAccumulator,
+        listeners: [CoreAudioPropertyListenerRegistration]
     ) {
         self.aggregateDevice = aggregateDevice
         self.processTap = processTap
         self.ioProcID = ioProcID
+        self.accumulator = accumulator
+        self.listeners = listeners
     }
 
-    func stop() {
+    func stop(flushingInto buffer: CaptureChunkBuffer?) {
+        for listener in listeners {
+            listener.remove()
+        }
         AudioDeviceStop(aggregateDevice.id, ioProcID)
         AudioDeviceDestroyIOProcID(aggregateDevice.id, ioProcID)
+        if let buffer, let tail = accumulator.flush() {
+            buffer.enqueue(tail)
+        }
         try? AudioHardwareSystem.shared.destroyAggregateDevice(aggregateDevice)
         try? AudioHardwareSystem.shared.destroyProcessTap(processTap)
     }
@@ -310,25 +855,13 @@ public final class SystemAudioCaptureSession: AudioCapturing, @unchecked Sendabl
 }
 #endif
 
-private final class CaptureTiming: @unchecked Sendable {
-    private let lock = NSLock()
-    private var nextStartTime: TimeInterval = 0
-
-    func claim(duration: TimeInterval) -> TimeInterval {
-        lock.lock()
-        defer { lock.unlock() }
-        let start = nextStartTime
-        nextStartTime += duration
-        return start
-    }
-}
-
 private extension AudioChunk {
     init?(
         audioBufferList inputData: UnsafePointer<AudioBufferList>,
         format: AudioStreamBasicDescription,
         targetChannelCount: Int,
-        timing: CaptureTiming
+        timing: CaptureTiming,
+        recoveryMarker: CaptureRecoveryMarker? = nil
     ) {
         let channelCount = Int(format.mChannelsPerFrame)
         let bytesPerSample = max(1, Int(format.mBitsPerChannel / 8))
@@ -346,32 +879,73 @@ private extension AudioChunk {
         }
         guard frameLength > 0 else { return nil }
 
-        var samples: [Float] = []
+        let samples: [Float]
         let emittedChannelCount: Int
         if targetChannelCount == 1 {
             emittedChannelCount = 1
-            samples.reserveCapacity(frameLength)
-            for frame in 0..<frameLength {
-                var sample: Float = 0
-                for channel in 0..<channelCount {
-                    sample += Self.sample(
-                        in: buffers,
+            if isFloat, bytesPerSample == MemoryLayout<Float>.size {
+                if !isNonInterleaved, let data = buffers[0].mData {
+                    let interleaved = Array(UnsafeBufferPointer(
+                        start: data.assumingMemoryBound(to: Float.self),
+                        count: frameLength * channelCount
+                    ))
+                    samples = AudioPCMUtilities.mixToMono(interleaved, channelCount: channelCount)
+                } else if isNonInterleaved, buffers.count >= channelCount {
+                    var channelPointers: [UnsafeMutablePointer<Float>] = []
+                    channelPointers.reserveCapacity(channelCount)
+                    for channel in 0..<channelCount {
+                        if let ptr = buffers[channel].mData?.assumingMemoryBound(to: Float.self) {
+                            channelPointers.append(ptr)
+                        }
+                    }
+                    if channelPointers.count == channelCount {
+                        samples = channelPointers.withUnsafeBufferPointer { pointerBuffer in
+                            AudioPCMUtilities.mixDeinterleavedToMono(
+                                channels: pointerBuffer.baseAddress!,
+                                channelCount: channelCount,
+                                frameLength: frameLength
+                            )
+                        }
+                    } else {
+                        samples = Self.scalarDownmix(
+                            buffers: buffers,
+                            format: format,
+                            frameLength: frameLength,
+                            channelCount: channelCount,
+                            bytesPerSample: bytesPerSample,
+                            isFloat: isFloat,
+                            isNonInterleaved: isNonInterleaved
+                        )
+                    }
+                } else {
+                    samples = Self.scalarDownmix(
+                        buffers: buffers,
                         format: format,
-                        frame: frame,
-                        channel: channel,
+                        frameLength: frameLength,
+                        channelCount: channelCount,
                         bytesPerSample: bytesPerSample,
                         isFloat: isFloat,
                         isNonInterleaved: isNonInterleaved
                     )
                 }
-                samples.append(sample / Float(max(1, channelCount)))
+            } else {
+                samples = Self.scalarDownmix(
+                    buffers: buffers,
+                    format: format,
+                    frameLength: frameLength,
+                    channelCount: channelCount,
+                    bytesPerSample: bytesPerSample,
+                    isFloat: isFloat,
+                    isNonInterleaved: isNonInterleaved
+                )
             }
         } else {
             emittedChannelCount = channelCount
-            samples.reserveCapacity(frameLength * channelCount)
+            var interleaved: [Float] = []
+            interleaved.reserveCapacity(frameLength * channelCount)
             for frame in 0..<frameLength {
                 for channel in 0..<channelCount {
-                    samples.append(Self.sample(
+                    interleaved.append(Self.sample(
                         in: buffers,
                         format: format,
                         frame: frame,
@@ -382,16 +956,48 @@ private extension AudioChunk {
                     ))
                 }
             }
+            samples = interleaved
         }
 
         let duration = Double(frameLength) / format.mSampleRate
+        let recoveryEvent = recoveryMarker?.take()
         self.init(
             samples: samples,
             sampleRate: format.mSampleRate,
             channelCount: emittedChannelCount,
             startTime: timing.claim(duration: duration),
-            duration: duration
+            duration: duration,
+            recoveryEvent: recoveryEvent
         )
+    }
+
+    private static func scalarDownmix(
+        buffers: UnsafeMutableAudioBufferListPointer,
+        format: AudioStreamBasicDescription,
+        frameLength: Int,
+        channelCount: Int,
+        bytesPerSample: Int,
+        isFloat: Bool,
+        isNonInterleaved: Bool
+    ) -> [Float] {
+        var samples: [Float] = []
+        samples.reserveCapacity(frameLength)
+        for frame in 0..<frameLength {
+            var sample: Float = 0
+            for channel in 0..<channelCount {
+                sample += Self.sample(
+                    in: buffers,
+                    format: format,
+                    frame: frame,
+                    channel: channel,
+                    bytesPerSample: bytesPerSample,
+                    isFloat: isFloat,
+                    isNonInterleaved: isNonInterleaved
+                )
+            }
+            samples.append(sample / Float(max(1, channelCount)))
+        }
+        return samples
     }
 
     private static func sample(

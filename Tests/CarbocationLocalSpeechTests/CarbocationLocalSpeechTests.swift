@@ -191,6 +191,8 @@ final class CarbocationLocalSpeechTests: XCTestCase {
     func testAudioCaptureConfigurationDefaultsToManagingApplicationAudioSession() {
         let configuration = AudioCaptureConfiguration()
         XCTAssertTrue(configuration.configuresApplicationAudioSession)
+        XCTAssertTrue(configuration.allowsBluetoothInput)
+        XCTAssertFalse(configuration.allowsSimultaneousPlayback)
         XCTAssertTrue(configuration.resilience.isEnabled)
         XCTAssertEqual(configuration.resilience.retainedBufferDuration, 2.0)
         XCTAssertEqual(configuration.resilience.maximumConsecutiveRecoveryAttempts, 5)
@@ -797,6 +799,265 @@ final class CarbocationLocalSpeechTests: XCTestCase {
         XCTAssertEqual(resampled.recoveryEvent, recoveryEvent)
     }
 
+    func testAudioResamplerAttenuatesAboveNyquistAliasing() throws {
+        let sampleRate = 48_000.0
+        let frameCount = 9_600 // 200 ms
+
+        let passbandSamples = (0..<frameCount).map { index in
+            Float(0.5 * sin(2.0 * Double.pi * 1_000.0 * Double(index) / sampleRate))
+        }
+        let aboveNyquistSamples = (0..<frameCount).map { index in
+            Float(0.5 * sin(2.0 * Double.pi * 14_000.0 * Double(index) / sampleRate))
+        }
+
+        let resampler = AudioResampler16kMono(targetSampleRate: 16_000)
+        let passbandOut = try resampler.prepareChunk(AudioChunk(
+            samples: passbandSamples,
+            sampleRate: sampleRate,
+            channelCount: 1,
+            startTime: 0
+        ))
+        let aboveNyquistOut = try resampler.prepareChunk(AudioChunk(
+            samples: aboveNyquistSamples,
+            sampleRate: sampleRate,
+            channelCount: 1,
+            startTime: 0
+        ))
+
+        let inputRMS = AudioLevelMeter.measure(samples: passbandSamples).rms
+        let passbandRMS = AudioLevelMeter.measure(samples: passbandOut.samples).rms
+        let aliasedRMS = AudioLevelMeter.measure(samples: aboveNyquistOut.samples).rms
+
+        XCTAssertGreaterThan(passbandRMS, inputRMS * 0.8)
+        XCTAssertLessThan(aliasedRMS, inputRMS * 0.05)
+    }
+
+    func testStreamingAudioResamplerPreservesContinuityAndHandlesRouteChange() throws {
+        let sourceRate = 48_000.0
+        let chunkFrames = 4_800 // 100 ms
+        let resampler = StreamingAudioResampler(targetSampleRate: 16_000, targetChannelCount: 1)
+
+        var emittedSamples: [Float] = []
+        var previousEndTime: TimeInterval = 0
+        for chunkIndex in 0..<10 {
+            let offset = chunkIndex * chunkFrames
+            let samples = (0..<chunkFrames).map { local in
+                Float(0.5 * sin(2.0 * Double.pi * 1_000.0 * Double(offset + local) / sourceRate))
+            }
+            let out = try resampler.process(AudioChunk(
+                samples: samples,
+                sampleRate: sourceRate,
+                channelCount: 1,
+                startTime: Double(chunkIndex) * 0.1
+            ))
+            XCTAssertEqual(out.sampleRate, 16_000, accuracy: 0.001)
+            XCTAssertEqual(out.channelCount, 1)
+            XCTAssertEqual(out.startTime, previousEndTime, accuracy: 0.001)
+            previousEndTime = out.startTime + out.duration
+            emittedSamples.append(contentsOf: out.samples)
+        }
+        if let tail = try resampler.flush() {
+            emittedSamples.append(contentsOf: tail.samples)
+        }
+
+        XCTAssertEqual(emittedSamples.count, 16_000, accuracy: 64)
+        let rms = AudioLevelMeter.measure(samples: emittedSamples).rms
+        XCTAssertEqual(rms, Float(0.5 / sqrt(2.0)), accuracy: 0.05)
+
+        // Simulate a route change to 24 kHz stereo with a recovery marker.
+        let recoveryEvent = AudioCaptureRecoveryEvent(
+            reason: .routeChanged,
+            attemptCount: 1,
+            unavailableDuration: 0.5,
+            message: "recovered"
+        )
+        let stereoFrames = 2_400 // 100 ms at 24 kHz
+        var stereoSamples: [Float] = []
+        stereoSamples.reserveCapacity(stereoFrames * 2)
+        for index in 0..<stereoFrames {
+            let sample = Float(0.4 * sin(2.0 * Double.pi * 440.0 * Double(index) / 24_000.0))
+            stereoSamples.append(sample)
+            stereoSamples.append(sample)
+        }
+        let recovered = try resampler.process(AudioChunk(
+            samples: stereoSamples,
+            sampleRate: 24_000,
+            channelCount: 2,
+            startTime: 1.5,
+            recoveryEvent: recoveryEvent
+        ))
+        XCTAssertEqual(recovered.sampleRate, 16_000, accuracy: 0.001)
+        XCTAssertEqual(recovered.channelCount, 1)
+        XCTAssertEqual(recovered.startTime, 1.5, accuracy: 0.001)
+        XCTAssertEqual(recovered.recoveryEvent, recoveryEvent)
+        XCTAssertFalse(recovered.samples.isEmpty)
+    }
+
+    func testAudioChunkStreamsResamplingNormalizesAndFlushesStream() async throws {
+        let sourceRate = 48_000.0
+        let chunkFrames = 4_800
+        let source = AsyncThrowingStream<AudioChunk, Error> { continuation in
+            for chunkIndex in 0..<5 {
+                let offset = chunkIndex * chunkFrames
+                var stereo: [Float] = []
+                stereo.reserveCapacity(chunkFrames * 2)
+                for local in 0..<chunkFrames {
+                    let s = Float(0.4 * sin(2.0 * Double.pi * 500.0 * Double(offset + local) / sourceRate))
+                    stereo.append(s)
+                    stereo.append(s)
+                }
+                continuation.yield(AudioChunk(
+                    samples: stereo,
+                    sampleRate: sourceRate,
+                    channelCount: 2,
+                    startTime: Double(chunkIndex) * 0.1
+                ))
+            }
+            continuation.finish()
+        }
+
+        var outputChunks: [AudioChunk] = []
+        for try await chunk in AudioChunkStreams.resampling(source, toSampleRate: 16_000, channelCount: 1) {
+            XCTAssertEqual(chunk.sampleRate, 16_000, accuracy: 0.001)
+            XCTAssertEqual(chunk.channelCount, 1)
+            outputChunks.append(chunk)
+        }
+
+        let totalSamples = outputChunks.reduce(0) { $0 + $1.samples.count }
+        XCTAssertEqual(totalSamples, 8_000, accuracy: 64)
+    }
+
+    func testAudioFileReaderResamplesFileDirectlyToTargetSampleRate() async throws {
+        let root = try makeTemporaryDirectory()
+        let url = root.appendingPathComponent("48k-stereo.wav")
+        let sampleRate = 48_000.0
+        let frameCount = 9_600 // 200 ms
+
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 2,
+            interleaved: false
+        ),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
+              let channels = buffer.floatChannelData
+        else {
+            XCTFail("Could not create test buffer.")
+            return
+        }
+
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+        for frame in 0..<frameCount {
+            let aliasedTone = Float(0.5 * sin(2.0 * Double.pi * 14_000.0 * Double(frame) / sampleRate))
+            channels[0][frame] = aliasedTone
+            channels[1][frame] = aliasedTone
+        }
+
+        var settings = format.settings
+        settings[AVLinearPCMIsNonInterleaved] = false
+        do {
+            let file = try AVAudioFile(
+                forWriting: url,
+                settings: settings,
+                commonFormat: .pcmFormatFloat32,
+                interleaved: false
+            )
+            try file.write(from: buffer)
+        }
+
+        let prepared = try await AudioResampler16kMono(targetSampleRate: 16_000).prepareFile(at: url)
+        XCTAssertEqual(prepared.sampleRate, 16_000, accuracy: 0.01)
+        XCTAssertEqual(prepared.samples.count, 3_200, accuracy: 64)
+        XCTAssertLessThan(AudioLevelMeter.measure(samples: prepared.samples).rms, 0.05)
+    }
+
+    func testCaptureChunkBufferEnforcesRetainedDurationAndTracksDrops() async throws {
+        let buffer = CaptureChunkBuffer(maximumBufferedDuration: 2.0)
+        for index in 0..<30 {
+            buffer.enqueue(AudioChunk(
+                samples: Array(repeating: Float(index), count: 1_600),
+                sampleRate: 16_000,
+                channelCount: 1,
+                startTime: Double(index) * 0.1,
+                duration: 0.1
+            ))
+        }
+        buffer.finish()
+
+        XCTAssertEqual(buffer.totalDroppedChunks, 10)
+        XCTAssertEqual(buffer.currentBufferedDuration, 2.0, accuracy: 0.001)
+
+        var receivedStarts: [TimeInterval] = []
+        let stream = buffer.makeStream(onTermination: {})
+        for try await chunk in stream {
+            receivedStarts.append(chunk.startTime)
+        }
+
+        XCTAssertEqual(receivedStarts.count, 20)
+        XCTAssertEqual(receivedStarts.first ?? -1, 1.0, accuracy: 0.001)
+        XCTAssertEqual(receivedStarts.last ?? -1, 2.9, accuracy: 0.001)
+    }
+
+    func testCaptureChunkBufferRunsTerminationHandlerOnEarlyBreak() async throws {
+        let buffer = CaptureChunkBuffer(maximumBufferedDuration: 2.0)
+        let terminated = expectation(description: "stream termination handler runs")
+        for index in 0..<4 {
+            buffer.enqueue(AudioChunk(
+                samples: [Float(index)],
+                sampleRate: 16_000,
+                channelCount: 1,
+                startTime: Double(index) * 0.1,
+                duration: 0.1
+            ))
+        }
+
+        let task = Task {
+            let stream = buffer.makeStream {
+                terminated.fulfill()
+            }
+            for try await _ in stream {
+                break
+            }
+        }
+        try await task.value
+        await fulfillment(of: [terminated], timeout: 2.0)
+    }
+
+    func testAudioChunkAccumulatorCoalescesSmallBuffersToTargetFrameDuration() {
+        var accumulator = AudioChunkAccumulator(targetFrameDuration: 0.1)
+        let sampleRate = 48_000.0
+        let ioFrames = 512
+        let recoveryEvent = AudioCaptureRecoveryEvent(reason: .routeChanged, attemptCount: 1)
+
+        var emitted: [AudioChunk] = []
+        for index in 0..<20 {
+            let start = Double(index * ioFrames) / sampleRate
+            let chunk = AudioChunk(
+                samples: Array(repeating: 0.25, count: ioFrames),
+                sampleRate: sampleRate,
+                channelCount: 1,
+                startTime: start,
+                duration: Double(ioFrames) / sampleRate,
+                recoveryEvent: index == 0 ? recoveryEvent : nil
+            )
+            emitted.append(contentsOf: accumulator.append(chunk))
+        }
+        if let tail = accumulator.flush() {
+            emitted.append(tail)
+        }
+
+        // 20 * 512 = 10,240 frames -> two full 4,800-frame (100 ms) chunks + 640-frame tail.
+        XCTAssertEqual(emitted.count, 3)
+        XCTAssertEqual(emitted[0].samples.count, 4_800)
+        XCTAssertEqual(emitted[0].startTime, 0, accuracy: 0.000_1)
+        XCTAssertEqual(emitted[0].recoveryEvent, recoveryEvent)
+        XCTAssertEqual(emitted[1].samples.count, 4_800)
+        XCTAssertEqual(emitted[1].startTime, 0.1, accuracy: 0.000_1)
+        XCTAssertNil(emitted[1].recoveryEvent)
+        XCTAssertEqual(emitted[2].samples.count, 640)
+        XCTAssertEqual(emitted[2].startTime, 0.2, accuracy: 0.000_1)
+    }
+
     func testCAFRecorderWritesMonoFloat32Samples() async throws {
         let root = try makeTemporaryDirectory()
         let url = root.appendingPathComponent("mono.caf")
@@ -884,10 +1145,13 @@ final class CarbocationLocalSpeechTests: XCTestCase {
         XCTAssertSamplesEqual(recorded.samples, samples)
     }
 
-    func testRecorderRejectsFormatChangesAfterCreation() async throws {
+    func testRecorderRejectsFormatChangesWhenPolicyIsFail() async throws {
         let root = try makeTemporaryDirectory()
         let url = root.appendingPathComponent("format-change.caf")
-        let recorder = AudioChunkFileRecorder(configuration: AudioRecordingConfiguration(fileURL: url))
+        let recorder = AudioChunkFileRecorder(configuration: AudioRecordingConfiguration(
+            fileURL: url,
+            formatChangePolicy: .fail
+        ))
 
         try await recorder.record(AudioChunk(
             samples: [0, 0.1],
@@ -917,6 +1181,58 @@ final class CarbocationLocalSpeechTests: XCTestCase {
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
+    }
+
+    func testRecorderResamplesMidStreamFormatChangesByDefault() async throws {
+        let root = try makeTemporaryDirectory()
+        let url = root.appendingPathComponent("route-change-resampling.caf")
+        let recorder = AudioChunkFileRecorder(configuration: AudioRecordingConfiguration(fileURL: url))
+
+        // 100 ms at 16 kHz mono.
+        let initialSamples = (0..<1_600).map { index in
+            Float(0.3 * sin(2.0 * Double.pi * 440.0 * Double(index) / 16_000.0))
+        }
+        try await recorder.record(AudioChunk(
+            samples: initialSamples,
+            sampleRate: 16_000,
+            channelCount: 1,
+            startTime: 0
+        ))
+
+        // Route change to 48 kHz stereo for 200 ms.
+        var stereo48k: [Float] = []
+        stereo48k.reserveCapacity(9_600 * 2)
+        for index in 0..<9_600 {
+            let sample = Float(0.3 * sin(2.0 * Double.pi * 440.0 * Double(index) / 48_000.0))
+            stereo48k.append(sample)
+            stereo48k.append(sample)
+        }
+        try await recorder.record(AudioChunk(
+            samples: stereo48k,
+            sampleRate: 48_000,
+            channelCount: 2,
+            startTime: 0.1,
+            recoveryEvent: AudioCaptureRecoveryEvent(reason: .routeChanged, attemptCount: 1)
+        ))
+
+        // Switch back to 16 kHz mono for 100 ms.
+        try await recorder.record(AudioChunk(
+            samples: initialSamples,
+            sampleRate: 16_000,
+            channelCount: 1,
+            startTime: 0.3
+        ))
+
+        let maybeSummary = try await recorder.finish()
+        let summary = try XCTUnwrap(maybeSummary)
+        let recorded = try readPCMFile(at: url)
+
+        XCTAssertEqual(summary.sampleRate, 16_000, accuracy: 0.01)
+        XCTAssertEqual(summary.channelCount, 1)
+        XCTAssertEqual(recorded.sampleRate, 16_000, accuracy: 0.01)
+        XCTAssertEqual(recorded.channelCount, 1)
+        XCTAssertEqual(summary.duration, 0.4, accuracy: 0.02)
+        XCTAssertEqual(Int64(recorded.frameCount), summary.frameCount)
     }
 
     func testRecorderRejectsUnalignedFrames() async throws {
@@ -1072,7 +1388,10 @@ final class CarbocationLocalSpeechTests: XCTestCase {
             continuation.yield(changed)
             continuation.finish()
         }
-        let recorder = AudioChunkFileRecorder(configuration: AudioRecordingConfiguration(fileURL: url))
+        let recorder = AudioChunkFileRecorder(configuration: AudioRecordingConfiguration(
+            fileURL: url,
+            formatChangePolicy: .fail
+        ))
         let stream = AudioChunkStreams.recording(source, recorder: recorder)
 
         var forwarded: [AudioChunk] = []
@@ -1090,6 +1409,43 @@ final class CarbocationLocalSpeechTests: XCTestCase {
         let summary = try XCTUnwrap(maybeSummary)
         XCTAssertEqual(forwarded, [first])
         XCTAssertEqual(summary.frameCount, 2)
+    }
+
+    func testRecordingStreamSurvivesRouteFormatChangeByDefault() async throws {
+        let root = try makeTemporaryDirectory()
+        let url = root.appendingPathComponent("stream-route-change.caf")
+        let first = AudioChunk(
+            samples: Array(repeating: 0.2, count: 4_800),
+            sampleRate: 48_000,
+            channelCount: 1,
+            startTime: 0
+        )
+        let changed = AudioChunk(
+            samples: Array(repeating: 0.2, count: 2_400),
+            sampleRate: 24_000,
+            channelCount: 1,
+            startTime: 0.1,
+            recoveryEvent: AudioCaptureRecoveryEvent(reason: .routeChanged, attemptCount: 1)
+        )
+        let source = AsyncThrowingStream<AudioChunk, Error> { continuation in
+            continuation.yield(first)
+            continuation.yield(changed)
+            continuation.finish()
+        }
+        let recorder = AudioChunkFileRecorder(configuration: AudioRecordingConfiguration(fileURL: url))
+        let stream = AudioChunkStreams.recording(source, recorder: recorder)
+
+        var forwarded: [AudioChunk] = []
+        for try await emitted in stream {
+            forwarded.append(emitted)
+        }
+
+        let maybeSummary = try await recorder.finish()
+        let summary = try XCTUnwrap(maybeSummary)
+        XCTAssertEqual(forwarded, [first, changed])
+        XCTAssertEqual(summary.sampleRate, 48_000, accuracy: 0.01)
+        XCTAssertEqual(summary.channelCount, 1)
+        XCTAssertEqual(summary.duration, 0.2, accuracy: 0.02)
     }
 
     func testAudioChunkTapErrorsBeforeForwardingFailingChunk() async throws {

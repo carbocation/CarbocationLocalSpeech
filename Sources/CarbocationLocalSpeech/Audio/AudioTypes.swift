@@ -88,6 +88,8 @@ public struct AudioCaptureConfiguration: Hashable, Sendable {
     public var preferredChannelCount: Int
     public var frameDuration: TimeInterval
     public var configuresApplicationAudioSession: Bool
+    public var allowsBluetoothInput: Bool
+    public var allowsSimultaneousPlayback: Bool
     public var resilience: AudioCaptureResilienceConfiguration
 
     public init(
@@ -95,12 +97,16 @@ public struct AudioCaptureConfiguration: Hashable, Sendable {
         preferredChannelCount: Int = 1,
         frameDuration: TimeInterval = 0.1,
         configuresApplicationAudioSession: Bool = true,
+        allowsBluetoothInput: Bool = true,
+        allowsSimultaneousPlayback: Bool = false,
         resilience: AudioCaptureResilienceConfiguration = AudioCaptureResilienceConfiguration()
     ) {
         self.preferredSampleRate = preferredSampleRate
         self.preferredChannelCount = preferredChannelCount
         self.frameDuration = frameDuration
         self.configuresApplicationAudioSession = configuresApplicationAudioSession
+        self.allowsBluetoothInput = allowsBluetoothInput
+        self.allowsSimultaneousPlayback = allowsSimultaneousPlayback
         self.resilience = resilience
     }
 }

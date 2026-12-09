@@ -6,22 +6,30 @@ public enum AudioRecordingFileFormat: Hashable, Sendable {
     case wavPCM16
 }
 
+public enum AudioRecordingFormatChangePolicy: String, Codable, Hashable, Sendable {
+    case resampleToInitialFormat
+    case fail
+}
+
 public struct AudioRecordingConfiguration: Hashable, Sendable {
     public var fileURL: URL
     public var format: AudioRecordingFileFormat
     public var overwriteExistingFile: Bool
     public var createParentDirectories: Bool
+    public var formatChangePolicy: AudioRecordingFormatChangePolicy
 
     public init(
         fileURL: URL,
         format: AudioRecordingFileFormat = .cafFloat32,
         overwriteExistingFile: Bool = false,
-        createParentDirectories: Bool = true
+        createParentDirectories: Bool = true,
+        formatChangePolicy: AudioRecordingFormatChangePolicy = .resampleToInitialFormat
     ) {
         self.fileURL = fileURL
         self.format = format
         self.overwriteExistingFile = overwriteExistingFile
         self.createParentDirectories = createParentDirectories
+        self.formatChangePolicy = formatChangePolicy
     }
 }
 
@@ -87,6 +95,7 @@ public actor AudioChunkFileRecorder {
     private var audioFormat: AVAudioFormat?
     private var sampleRate: Double?
     private var channelCount: Int?
+    private var formatResampler: StreamingAudioResampler?
     private var frameCount: Int64 = 0
     private var isFinished = false
     private var cachedSummary: AudioRecordingSummary?
@@ -104,23 +113,53 @@ public actor AudioChunkFileRecorder {
             return
         }
 
-        try validate(chunk)
+        try validateStructure(chunk)
 
         if audioFile == nil {
             try openFile(for: chunk)
         }
 
-        guard let audioFile, let audioFormat else {
+        guard let audioFile,
+              let audioFormat,
+              let targetSampleRate = sampleRate,
+              let targetChannelCount = channelCount
+        else {
             return
         }
 
-        let buffer = try Self.makeBuffer(
-            from: chunk,
-            format: configuration.format,
-            audioFormat: audioFormat
-        )
-        try audioFile.write(from: buffer)
-        frameCount += Int64(buffer.frameLength)
+        let matchesInitialFormat = abs(targetSampleRate - chunk.sampleRate) <= 0.000_001
+            && targetChannelCount == chunk.channelCount
+
+        if matchesInitialFormat {
+            if let formatResampler {
+                if let tail = try formatResampler.flush(), !tail.samples.isEmpty {
+                    try write(chunk: tail, to: audioFile, audioFormat: audioFormat)
+                }
+                self.formatResampler = nil
+            }
+            try write(chunk: chunk, to: audioFile, audioFormat: audioFormat)
+            return
+        }
+
+        switch configuration.formatChangePolicy {
+        case .fail:
+            throw AudioRecordingError.formatChanged(
+                expectedSampleRate: targetSampleRate,
+                actualSampleRate: chunk.sampleRate,
+                expectedChannelCount: targetChannelCount,
+                actualChannelCount: chunk.channelCount
+            )
+        case .resampleToInitialFormat:
+            let resampler = formatResampler ?? StreamingAudioResampler(
+                targetSampleRate: targetSampleRate,
+                targetChannelCount: targetChannelCount
+            )
+            formatResampler = resampler
+            let converted = try resampler.process(chunk)
+            if !converted.samples.isEmpty {
+                try write(chunk: converted, to: audioFile, audioFormat: audioFormat)
+            }
+        }
     }
 
     public func finish() throws -> AudioRecordingSummary? {
@@ -128,12 +167,22 @@ public actor AudioChunkFileRecorder {
             isFinished = true
             audioFile = nil
             audioFormat = nil
+            formatResampler = nil
             return cachedSummary
+        }
+
+        if let audioFile,
+           let audioFormat,
+           let formatResampler,
+           let tail = try formatResampler.flush(),
+           !tail.samples.isEmpty {
+            try write(chunk: tail, to: audioFile, audioFormat: audioFormat)
         }
 
         isFinished = true
         audioFile = nil
         audioFormat = nil
+        formatResampler = nil
 
         guard let sampleRate, let channelCount, frameCount > 0 else {
             return nil
@@ -150,7 +199,21 @@ public actor AudioChunkFileRecorder {
         return summary
     }
 
-    private func validate(_ chunk: AudioChunk) throws {
+    private func write(
+        chunk: AudioChunk,
+        to audioFile: AVAudioFile,
+        audioFormat: AVAudioFormat
+    ) throws {
+        let buffer = try Self.makeBuffer(
+            from: chunk,
+            format: configuration.format,
+            audioFormat: audioFormat
+        )
+        try audioFile.write(from: buffer)
+        frameCount += Int64(buffer.frameLength)
+    }
+
+    private func validateStructure(_ chunk: AudioChunk) throws {
         guard chunk.sampleRate.isFinite, chunk.sampleRate > 0 else {
             throw AudioRecordingError.invalidSampleRate(chunk.sampleRate)
         }
@@ -161,20 +224,6 @@ public actor AudioChunkFileRecorder {
             throw AudioRecordingError.invalidFrameCount(
                 sampleCount: chunk.samples.count,
                 channelCount: chunk.channelCount
-            )
-        }
-
-        guard let sampleRate, let channelCount else {
-            return
-        }
-        guard abs(sampleRate - chunk.sampleRate) <= 0.000_001,
-              channelCount == chunk.channelCount
-        else {
-            throw AudioRecordingError.formatChanged(
-                expectedSampleRate: sampleRate,
-                actualSampleRate: chunk.sampleRate,
-                expectedChannelCount: channelCount,
-                actualChannelCount: chunk.channelCount
             )
         }
     }
@@ -329,9 +378,45 @@ public actor AudioChunkFileRecorder {
 }
 
 public enum AudioChunkStreams {
+    public static func resampling(
+        _ source: AsyncThrowingStream<AudioChunk, Error>,
+        toSampleRate targetSampleRate: Double = 16_000,
+        channelCount targetChannelCount: Int = 1,
+        bufferingPolicy: AsyncThrowingStream<AudioChunk, Error>.Continuation.BufferingPolicy = .unbounded
+    ) -> AsyncThrowingStream<AudioChunk, Error> {
+        AsyncThrowingStream(bufferingPolicy: bufferingPolicy) { continuation in
+            let task = Task {
+                let resampler = StreamingAudioResampler(
+                    targetSampleRate: targetSampleRate,
+                    targetChannelCount: targetChannelCount
+                )
+                do {
+                    for try await chunk in source {
+                        try Task.checkCancellation()
+                        let converted = try resampler.process(chunk)
+                        if !converted.samples.isEmpty || converted.recoveryEvent != nil {
+                            continuation.yield(converted)
+                        }
+                    }
+                    if let tail = try resampler.flush(),
+                       !tail.samples.isEmpty || tail.recoveryEvent != nil {
+                        continuation.yield(tail)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
     public static func tap(
         _ source: AsyncThrowingStream<AudioChunk, Error>,
-        bufferingPolicy: AsyncThrowingStream<AudioChunk, Error>.Continuation.BufferingPolicy = .bufferingNewest(8),
+        bufferingPolicy: AsyncThrowingStream<AudioChunk, Error>.Continuation.BufferingPolicy = .unbounded,
         onChunk: @escaping @Sendable (AudioChunk) async throws -> Void
     ) -> AsyncThrowingStream<AudioChunk, Error> {
         AsyncThrowingStream(bufferingPolicy: bufferingPolicy) { continuation in
@@ -357,7 +442,7 @@ public enum AudioChunkStreams {
     public static func recording(
         _ source: AsyncThrowingStream<AudioChunk, Error>,
         recorder: AudioChunkFileRecorder,
-        bufferingPolicy: AsyncThrowingStream<AudioChunk, Error>.Continuation.BufferingPolicy = .bufferingNewest(8)
+        bufferingPolicy: AsyncThrowingStream<AudioChunk, Error>.Continuation.BufferingPolicy = .unbounded
     ) -> AsyncThrowingStream<AudioChunk, Error> {
         AsyncThrowingStream(bufferingPolicy: bufferingPolicy) { continuation in
             let task = Task {
