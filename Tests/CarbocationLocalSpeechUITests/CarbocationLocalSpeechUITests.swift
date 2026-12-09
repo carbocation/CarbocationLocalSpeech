@@ -18,6 +18,30 @@ final class CarbocationLocalSpeechUITests: XCTestCase {
         XCTAssertEqual(label?.tone, .secondary)
     }
 
+    func testDefaultFluidAudioProviderLabels() {
+        let parakeetV3 = FluidAudioASRModelCatalog.parakeetTDTv3.option(availability: .available)
+        let parakeetEOU = FluidAudioASRModelCatalog.parakeetEOU.option(availability: .unavailable(.assetDownloadRequired))
+        let nemotron = FluidAudioASRModelCatalog.nemotronUnified.option(availability: .available)
+        let senseVoice = FluidAudioASRModelCatalog.senseVoice.option(availability: .available)
+
+        XCTAssertEqual(
+            SpeechModelPickerLabelPolicy.default.systemProviderLabel(for: parakeetV3)?.title,
+            "Fast ANE"
+        )
+        XCTAssertEqual(
+            SpeechModelPickerLabelPolicy.default.systemProviderLabel(for: parakeetEOU)?.title,
+            "Low Latency"
+        )
+        XCTAssertEqual(
+            SpeechModelPickerLabelPolicy.default.systemProviderLabel(for: nemotron)?.title,
+            "Unified ANE"
+        )
+        XCTAssertEqual(
+            SpeechModelPickerLabelPolicy.default.systemProviderLabel(for: senseVoice)?.title,
+            "CJK + Multilingual"
+        )
+    }
+
     func testRecommendedInstalledLabelsApplyOnlyToCuratedModels() {
         let curatedSmall = CuratedSpeechModel(
             id: "small",

@@ -29,7 +29,7 @@ internal enum FluidAudioModelInstallFailureKind: Sendable {
 }
 
 internal enum FluidAudioModelInstallDiagnostics {
-    static func mapProgress(_ progress: DownloadUtils.DownloadProgress) -> FluidAudioModelInstallProgress {
+    static func mapProgress(_ progress: DownloadProgress) -> FluidAudioModelInstallProgress {
         let phase: FluidAudioModelInstallPhase
         switch progress.phase {
         case .listing:

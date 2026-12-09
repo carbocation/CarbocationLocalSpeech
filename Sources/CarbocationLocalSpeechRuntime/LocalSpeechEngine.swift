@@ -1,4 +1,5 @@
 import CarbocationAppleSpeechRuntime
+import CarbocationFluidAudioASRRuntime
 import CarbocationLocalSpeech
 import CarbocationWhisperRuntime
 import Foundation
@@ -7,15 +8,21 @@ public struct SpeechLoadOptions: Hashable, Sendable {
     public var locale: Locale
     public var preload: Bool
     public var installSystemAssetsIfNeeded: Bool
+    public var installFluidAudioAssetsIfNeeded: Bool?
+    public var fluidAudioModelsDirectory: URL?
 
     public init(
         locale: Locale = .current,
         preload: Bool = true,
-        installSystemAssetsIfNeeded: Bool = false
+        installSystemAssetsIfNeeded: Bool = false,
+        installFluidAudioAssetsIfNeeded: Bool? = nil,
+        fluidAudioModelsDirectory: URL? = nil
     ) {
         self.locale = locale
         self.preload = preload
         self.installSystemAssetsIfNeeded = installSystemAssetsIfNeeded
+        self.installFluidAudioAssetsIfNeeded = installFluidAudioAssetsIfNeeded
+        self.fluidAudioModelsDirectory = fluidAudioModelsDirectory
     }
 }
 
@@ -88,16 +95,19 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
 
     private let whisperEngine: WhisperEngine
     private let appleSpeechEngine: AppleSpeechEngine
+    private let fluidAudioASREngine: FluidAudioASREngine
     private var loadedInfo: LocalSpeechLoadedModelInfo?
     private var registeredDiarizer: (any SpeakerDiarizer)?
     private var registeredStreamingDiarizer: (any StreamingSpeakerDiarizer)?
 
     public init(
         whisperEngine: WhisperEngine = WhisperEngine(),
-        appleSpeechEngine: AppleSpeechEngine = AppleSpeechEngine()
+        appleSpeechEngine: AppleSpeechEngine = AppleSpeechEngine(),
+        fluidAudioASREngine: FluidAudioASREngine = FluidAudioASREngine()
     ) {
         self.whisperEngine = whisperEngine
         self.appleSpeechEngine = appleSpeechEngine
+        self.fluidAudioASREngine = fluidAudioASREngine
     }
 
     public func registerDiarizer(_ diarizer: any SpeakerDiarizer) {
@@ -128,6 +138,21 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
         await AppleSpeechEngine.systemModelOption(locale: locale).map { [$0] } ?? []
     }
 
+    public nonisolated static func fluidAudioModelOptions(
+        configuration: FluidAudioASRConfiguration = FluidAudioASRConfiguration()
+    ) -> [SpeechSystemModelOption] {
+        FluidAudioASREngine.modelOptions(configuration: configuration)
+    }
+
+    public nonisolated static func providerModelOptions(
+        locale: Locale,
+        fluidAudioConfiguration: FluidAudioASRConfiguration = FluidAudioASRConfiguration()
+    ) async -> [SpeechSystemModelOption] {
+        let system = await systemModelOptions(locale: locale)
+        let fluidAudio = fluidAudioModelOptions(configuration: fluidAudioConfiguration)
+        return system + fluidAudio
+    }
+
     public nonisolated static func selection(from storageValue: String) throws -> SpeechModelSelection {
         guard let selection = SpeechModelSelection(storageValue: storageValue) else {
             throw LocalSpeechEngineError.invalidSelection(storageValue)
@@ -139,7 +164,8 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
         from storageValue: String,
         in library: SpeechModelLibrary,
         locale: Locale = .current,
-        refreshingLibrary: Bool = true
+        refreshingLibrary: Bool = true,
+        fluidAudioConfiguration: FluidAudioASRConfiguration = FluidAudioASRConfiguration()
     ) async -> LocalSpeechLoadPlan? {
         guard let selection = SpeechModelSelection(storageValue: storageValue) else {
             return nil
@@ -168,6 +194,18 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
                 capabilities: option.capabilities,
                 availability: option.availability
             )
+        case .fluidAudio(let id):
+            guard let option = FluidAudioASREngine.modelOption(for: id, configuration: fluidAudioConfiguration),
+                  option.availability.isLoadPlannable
+            else {
+                return nil
+            }
+            return LocalSpeechLoadPlan(
+                selection: option.selection,
+                displayName: option.displayName,
+                capabilities: option.capabilities,
+                availability: option.availability
+            )
         }
     }
 
@@ -182,6 +220,8 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
             return model?.capabilities ?? .whisperCppDefault
         case .system(.appleSpeech):
             return .appleSpeechDefault
+        case .fluidAudio(let id):
+            return FluidAudioASRModelCatalog.descriptor(for: id).capabilities
         }
     }
 
@@ -198,6 +238,7 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
             guard let model else {
                 throw LocalSpeechEngineError.installedModelNotFound(id)
             }
+            await fluidAudioASREngine.unload()
             let loaded = try await whisperEngine.load(
                 model: model,
                 from: root,
@@ -224,6 +265,7 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
                     installAssetsIfNeeded: options.installSystemAssetsIfNeeded
                 )
                 await whisperEngine.unload()
+                await fluidAudioASREngine.unload()
                 let info = LocalSpeechLoadedModelInfo(
                     selection: selection,
                     displayName: AppleSpeechEngine.displayName,
@@ -239,12 +281,35 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
             } catch {
                 throw LocalSpeechEngineError.unavailableSystemModel(.appleSpeech)
             }
+        case .fluidAudio(let id):
+            do {
+                await whisperEngine.unload()
+                let customConfiguration: FluidAudioASRConfiguration? = options.fluidAudioModelsDirectory.map {
+                    FluidAudioASRConfiguration(modelsDirectory: $0)
+                }
+                let loaded = try await fluidAudioASREngine.load(
+                    model: id,
+                    configuration: customConfiguration,
+                    installIfNeeded: options.installFluidAudioAssetsIfNeeded ?? options.installSystemAssetsIfNeeded
+                )
+                let info = LocalSpeechLoadedModelInfo(
+                    selection: selection,
+                    displayName: loaded.displayName,
+                    backend: loaded.backend,
+                    capabilities: loaded.capabilities
+                )
+                loadedInfo = info
+                return info
+            } catch {
+                throw LocalSpeechEngineError.providerFailed(error.localizedDescription)
+            }
         }
     }
 
     public func unload() async {
         loadedInfo = nil
         await whisperEngine.unload()
+        await fluidAudioASREngine.unload()
         try? await unloadDiarizers()
     }
 
@@ -287,6 +352,17 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
             } catch {
                 throw LocalSpeechEngineError.providerFailed(error.localizedDescription)
             }
+        case .fluidAudio:
+            do {
+                return try await fluidAudioASREngine.transcribe(file: url, options: options)
+            } catch let error as FluidAudioASREngineError {
+                if case .unsupportedFeatures(let features) = error {
+                    throw LocalSpeechEngineError.unsupportedFeature(features.map(\.rawValue).sorted().joined(separator: ", "))
+                }
+                throw LocalSpeechEngineError.providerFailed(error.localizedDescription)
+            } catch {
+                throw LocalSpeechEngineError.providerFailed(error.localizedDescription)
+            }
         }
     }
 
@@ -305,6 +381,17 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
             do {
                 return try await appleSpeechEngine.transcribe(audio: audio, options: options)
             } catch let error as AppleSpeechEngineError {
+                if case .unsupportedFeatures(let features) = error {
+                    throw LocalSpeechEngineError.unsupportedFeature(features.map(\.rawValue).sorted().joined(separator: ", "))
+                }
+                throw LocalSpeechEngineError.providerFailed(error.localizedDescription)
+            } catch {
+                throw LocalSpeechEngineError.providerFailed(error.localizedDescription)
+            }
+        case .fluidAudio:
+            do {
+                return try await fluidAudioASREngine.transcribe(audio: audio, options: options)
+            } catch let error as FluidAudioASREngineError {
                 if case .unsupportedFeatures(let features) = error {
                     throw LocalSpeechEngineError.unsupportedFeature(features.map(\.rawValue).sorted().joined(separator: ", "))
                 }
@@ -369,6 +456,23 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
             return AsyncThrowingStream { continuation in
                 let task = Task {
                     let providerStream = appleSpeechEngine.stream(audio: audio, options: options)
+                    do {
+                        for try await event in providerStream {
+                            continuation.yield(event)
+                        }
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                continuation.onTermination = { _ in
+                    task.cancel()
+                }
+            }
+        case .fluidAudio:
+            return AsyncThrowingStream { continuation in
+                let task = Task {
+                    let providerStream = fluidAudioASREngine.stream(audio: audio, options: options)
                     do {
                         for try await event in providerStream {
                             continuation.yield(event)

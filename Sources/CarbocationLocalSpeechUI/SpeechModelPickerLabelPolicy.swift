@@ -26,6 +26,10 @@ public struct SpeechModelPickerStatusLabel: Equatable, Hashable, Sendable {
 
 public struct SpeechModelPickerLabelPolicy: Equatable, Sendable {
     public static let builtInLabel = SpeechModelPickerStatusLabel("Built In", tone: .secondary)
+    public static let fastANELabel = SpeechModelPickerStatusLabel("Fast ANE", tone: .accent)
+    public static let lowLatencyLabel = SpeechModelPickerStatusLabel("Low Latency", tone: .accent)
+    public static let unifiedANELabel = SpeechModelPickerStatusLabel("Unified ANE", tone: .accent)
+    public static let cjkMultilingualLabel = SpeechModelPickerStatusLabel("CJK + Multilingual", tone: .secondary)
     public static let recommendedLabel = SpeechModelPickerStatusLabel("Recommended", tone: .accent)
     public static let bestLiveEnglishLabel = SpeechModelPickerStatusLabel("Best Live English", tone: .accent)
     public static let bestLiveMultilingualLabel = SpeechModelPickerStatusLabel("Best Live Multilingual", tone: .accent)
@@ -33,7 +37,11 @@ public struct SpeechModelPickerLabelPolicy: Equatable, Sendable {
     public static let bestInstalledLabel = SpeechModelPickerStatusLabel("Best Installed", tone: .positive)
 
     public static let defaultSystemProviderLabels: [SpeechModelSelection: SpeechModelPickerStatusLabel] = [
-        .system(.appleSpeech): builtInLabel
+        .system(.appleSpeech): builtInLabel,
+        .fluidAudio(.parakeetTDTv3): fastANELabel,
+        .fluidAudio(.parakeetEOU): lowLatencyLabel,
+        .fluidAudio(.nemotronUnified): unifiedANELabel,
+        .fluidAudio(.senseVoice): cjkMultilingualLabel
     ]
 
     public static let defaultRecommendationLabels: [CuratedSpeechModelRecommendation: SpeechModelPickerStatusLabel] = [

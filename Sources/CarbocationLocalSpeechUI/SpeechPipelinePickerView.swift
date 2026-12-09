@@ -10,6 +10,7 @@ public struct SpeechPipelinePickerView: View {
     private let confirmDisabled: Bool
     private let showsConfirmationFooter: Bool
     private let systemOptions: [SpeechSystemModelOption]
+    private let fluidAudioOptions: [SpeechSystemModelOption]
     private let curatedCatalog: [CuratedSpeechModel]
     private let diarizationOptions: [DiarizationModelOption]
     private let labelPolicy: SpeechModelPickerLabelPolicy
@@ -29,6 +30,7 @@ public struct SpeechPipelinePickerView: View {
         confirmDisabled: Bool = false,
         showsConfirmationFooter: Bool = true,
         systemOptions: [SpeechSystemModelOption] = [],
+        fluidAudioOptions: [SpeechSystemModelOption] = [],
         curatedCatalog: [CuratedSpeechModel] = CuratedSpeechModelCatalog.all,
         diarizationOptions: [DiarizationModelOption] = DiarizationModelCatalog.all,
         labelPolicy: SpeechModelPickerLabelPolicy = .default,
@@ -47,6 +49,7 @@ public struct SpeechPipelinePickerView: View {
         self.confirmDisabled = confirmDisabled
         self.showsConfirmationFooter = showsConfirmationFooter
         self.systemOptions = systemOptions
+        self.fluidAudioOptions = fluidAudioOptions
         self.curatedCatalog = curatedCatalog
         self.diarizationOptions = diarizationOptions
         self.labelPolicy = labelPolicy
@@ -136,6 +139,7 @@ public struct SpeechPipelinePickerView: View {
                 confirmDisabled: confirmDisabled,
                 showsConfirmationFooter: false,
                 systemOptions: systemOptions,
+                fluidAudioOptions: fluidAudioOptions,
                 curatedCatalog: curatedCatalog,
                 labelPolicy: labelPolicy,
                 physicalMemoryBytes: physicalMemoryBytes,

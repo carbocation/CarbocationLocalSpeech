@@ -89,6 +89,34 @@ public enum SpeechModelStorage {
         return base.appendingPathComponent("DiarizationModels", isDirectory: true)
     }
 
+    public static func fluidAudioASRModelsDirectory(
+        sharedGroupIdentifier: String = defaultSharedGroupID,
+        appSupportFolderName: String,
+        fileManager: FileManager = .default
+    ) -> URL {
+        fluidAudioASRModelsDirectory(
+            sharedGroupIdentifier: sharedGroupIdentifier,
+            appSupportFolderName: appSupportFolderName,
+            fileManager: fileManager,
+            sharedGroupRootResolver: defaultSharedGroupRoot
+        )
+    }
+
+    static func fluidAudioASRModelsDirectory(
+        sharedGroupIdentifier: String = defaultSharedGroupID,
+        appSupportFolderName: String,
+        fileManager: FileManager = .default,
+        sharedGroupRootResolver: SharedGroupRootResolver
+    ) -> URL {
+        let base = sharedGroupRoot(
+            identifier: sharedGroupIdentifier,
+            fileManager: fileManager,
+            sharedGroupRootResolver: sharedGroupRootResolver
+        )
+            ?? appSupportDirectory(appSupportFolderName: appSupportFolderName, fileManager: fileManager)
+        return base.appendingPathComponent("FluidAudioASRModels", isDirectory: true)
+    }
+
     public static func legacyPerAppModelsDirectory(
         appSupportFolderName: String,
         fileManager: FileManager = .default

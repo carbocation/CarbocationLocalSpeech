@@ -283,6 +283,7 @@ let package = Package(
         .library(name: "CarbocationLocalSpeech", targets: ["CarbocationLocalSpeech"]),
         .library(name: "CarbocationWhisperRuntime", targets: ["CarbocationWhisperRuntime"]),
         .library(name: "CarbocationAppleSpeechRuntime", targets: ["CarbocationAppleSpeechRuntime"]),
+        .library(name: "CarbocationFluidAudioASRRuntime", targets: ["CarbocationFluidAudioASRRuntime"]),
         .library(name: "CarbocationLocalSpeechRuntime", targets: ["CarbocationLocalSpeechRuntime"]),
         .library(name: "CarbocationDiarizationRuntime", targets: ["CarbocationDiarizationRuntime"]),
         .library(name: "CarbocationLocalSpeechUI", targets: ["CarbocationLocalSpeechUI"]),
@@ -291,7 +292,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/FluidInference/FluidAudio.git",
-            .upToNextMinor(from: "0.14.7")
+            .upToNextMinor(from: "0.18.6")
         )
     ],
     targets: [
@@ -333,11 +334,24 @@ let package = Package(
             ]
         ),
         .target(
+            name: "CarbocationFluidAudioASRRuntime",
+            dependencies: [
+                "CarbocationLocalSpeech",
+                .product(name: "FluidAudio", package: "FluidAudio")
+            ],
+            linkerSettings: [
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("CoreML"),
+                .linkedFramework("Foundation")
+            ]
+        ),
+        .target(
             name: "CarbocationLocalSpeechRuntime",
             dependencies: [
                 "CarbocationLocalSpeech",
                 "CarbocationWhisperRuntime",
-                "CarbocationAppleSpeechRuntime"
+                "CarbocationAppleSpeechRuntime",
+                "CarbocationFluidAudioASRRuntime"
             ]
         ),
         .target(
@@ -380,7 +394,12 @@ let package = Package(
         ),
         .testTarget(
             name: "CarbocationAppleSpeechRuntimeTests",
-            dependencies: ["CarbocationAppleSpeechRuntime"]
+            dependencies: ["CarbocationAppleSpeechRuntime"],
+            swiftSettings: appleSpeechRuntimeSwiftSettings
+        ),
+        .testTarget(
+            name: "CarbocationFluidAudioASRRuntimeTests",
+            dependencies: ["CarbocationFluidAudioASRRuntime"]
         ),
         .testTarget(
             name: "CarbocationLocalSpeechRuntimeTests",

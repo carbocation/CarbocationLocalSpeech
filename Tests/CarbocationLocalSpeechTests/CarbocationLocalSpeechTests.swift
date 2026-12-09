@@ -13,6 +13,39 @@ final class CarbocationLocalSpeechTests: XCTestCase {
         let encoded = try JSONEncoder().encode(SpeechModelSelection.system(.appleSpeech))
         XCTAssertEqual(String(data: encoded, encoding: .utf8), "\"system.apple-speech\"")
         XCTAssertEqual(try JSONDecoder().decode(SpeechModelSelection.self, from: encoded), .system(.appleSpeech))
+
+        for modelID in FluidAudioASRModelID.allCases {
+            let selection = SpeechModelSelection.fluidAudio(modelID)
+            XCTAssertEqual(SpeechModelSelection(storageValue: modelID.rawValue), selection)
+            XCTAssertEqual(selection.storageValue, modelID.rawValue)
+            XCTAssertEqual(selection.fluidAudioID, modelID)
+
+            let encodedFluid = try JSONEncoder().encode(selection)
+            XCTAssertEqual(String(data: encodedFluid, encoding: .utf8), "\"\(modelID.rawValue)\"")
+            XCTAssertEqual(try JSONDecoder().decode(SpeechModelSelection.self, from: encodedFluid), selection)
+        }
+    }
+
+    func testPipelineSelectionRoundTripsFluidAudioASRWithDiarization() throws {
+        let selection = SpeechPipelineSelection(
+            transcription: .fluidAudio(.parakeetTDTv3),
+            diarization: SpeechDiarizationSelection(
+                file: .fluidAudio(.offline),
+                streaming: .fluidAudio(.streamingSortformer)
+            )
+        )
+        XCTAssertEqual(SpeechPipelineSelection(storageValue: selection.storageValue), selection)
+        XCTAssertEqual(
+            SpeechPipelineSelection(storageValue: FluidAudioASRModelID.parakeetEOU.rawValue),
+            SpeechPipelineSelection(transcription: .fluidAudio(.parakeetEOU), diarization: .off)
+        )
+        XCTAssertEqual(FluidAudioASRModelCatalog.all.count, FluidAudioASRModelID.allCases.count)
+
+        let customDir = SpeechModelStorage.fluidAudioASRModelsDirectory(
+            appSupportFolderName: "CarbocationTest",
+            sharedGroupRootResolver: { _, _ in nil }
+        )
+        XCTAssertEqual(customDir.lastPathComponent, "FluidAudioASRModels")
     }
 
     func testPipelineSelectionStorageRoundTripsTranscriptionAndDiarization() throws {

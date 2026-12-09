@@ -4,9 +4,18 @@ public enum SpeechSystemModelID: String, Codable, Hashable, Sendable {
     case appleSpeech = "system.apple-speech"
 }
 
+public enum FluidAudioASRModelID: String, Codable, Hashable, Sendable, CaseIterable {
+    case parakeetTDTv3 = "asr.fluid-audio.parakeet-tdt-v3"
+    case parakeetTDTv2 = "asr.fluid-audio.parakeet-tdt-v2"
+    case parakeetEOU = "asr.fluid-audio.parakeet-eou"
+    case nemotronUnified = "asr.fluid-audio.nemotron-unified"
+    case senseVoice = "asr.fluid-audio.sensevoice-small"
+}
+
 public enum SpeechModelSelection: Codable, Hashable, Sendable {
     case installed(UUID)
     case system(SpeechSystemModelID)
+    case fluidAudio(FluidAudioASRModelID)
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -25,6 +34,10 @@ public enum SpeechModelSelection: Codable, Hashable, Sendable {
             self = .system(systemModel)
             return
         }
+        if let fluidAudioModel = FluidAudioASRModelID(rawValue: storageValue) {
+            self = .fluidAudio(fluidAudioModel)
+            return
+        }
         guard let uuid = UUID(uuidString: storageValue) else {
             return nil
         }
@@ -37,7 +50,16 @@ public enum SpeechModelSelection: Codable, Hashable, Sendable {
             return id.uuidString
         case .system(let id):
             return id.rawValue
+        case .fluidAudio(let id):
+            return id.rawValue
         }
+    }
+
+    public var fluidAudioID: FluidAudioASRModelID? {
+        if case .fluidAudio(let id) = self {
+            return id
+        }
+        return nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -182,12 +204,190 @@ public struct SpeechModelCapabilities: Codable, Hashable, Sendable {
         supportsLiveTranscription: true,
         supportsDictationPreset: true,
         supportsTranslation: false,
-        supportsWordTimestamps: false,
+        supportsWordTimestamps: true,
         supportsLanguageDetection: false,
         supportsDiarization: false,
         supportsCoreMLAcceleration: false,
         supportedLanguages: []
     )
+
+    public static let fluidAudioParakeetTDTv3Default = SpeechModelCapabilities(
+        supportsFileTranscription: true,
+        supportsLiveTranscription: true,
+        supportsDictationPreset: true,
+        supportsTranslation: false,
+        supportsWordTimestamps: true,
+        supportsLanguageDetection: true,
+        supportsDiarization: false,
+        supportsCoreMLAcceleration: true,
+        supportedLanguages: [
+            "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de",
+            "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "ru",
+            "sk", "sl", "es", "sv", "uk"
+        ]
+    )
+
+    public static let fluidAudioParakeetTDTv2Default = SpeechModelCapabilities(
+        supportsFileTranscription: true,
+        supportsLiveTranscription: true,
+        supportsDictationPreset: true,
+        supportsTranslation: false,
+        supportsWordTimestamps: true,
+        supportsLanguageDetection: false,
+        supportsDiarization: false,
+        supportsCoreMLAcceleration: true,
+        supportedLanguages: ["en"]
+    )
+
+    public static let fluidAudioParakeetEOUDefault = SpeechModelCapabilities(
+        supportsFileTranscription: true,
+        supportsLiveTranscription: true,
+        supportsDictationPreset: true,
+        supportsTranslation: false,
+        supportsWordTimestamps: false,
+        supportsLanguageDetection: false,
+        supportsDiarization: false,
+        supportsCoreMLAcceleration: true,
+        supportedLanguages: ["en"]
+    )
+
+    public static let fluidAudioNemotronUnifiedDefault = SpeechModelCapabilities(
+        supportsFileTranscription: true,
+        supportsLiveTranscription: true,
+        supportsDictationPreset: true,
+        supportsTranslation: false,
+        supportsWordTimestamps: true,
+        supportsLanguageDetection: true,
+        supportsDiarization: false,
+        supportsCoreMLAcceleration: true,
+        supportedLanguages: [
+            "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de",
+            "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "ru",
+            "sk", "sl", "es", "sv", "uk"
+        ]
+    )
+
+    public static let fluidAudioSenseVoiceDefault = SpeechModelCapabilities(
+        supportsFileTranscription: true,
+        supportsLiveTranscription: true,
+        supportsDictationPreset: true,
+        supportsTranslation: false,
+        supportsWordTimestamps: false,
+        supportsLanguageDetection: true,
+        supportsDiarization: false,
+        supportsCoreMLAcceleration: true,
+        supportedLanguages: ["zh", "en", "yue", "ja", "ko"]
+    )
+}
+
+public struct FluidAudioASRModelDescriptor: Identifiable, Hashable, Sendable {
+    public var id: FluidAudioASRModelID
+    public var displayName: String
+    public var subtitle: String
+    public var systemImageName: String
+    public var approximateSizeBytes: Int64
+    public var capabilities: SpeechModelCapabilities
+
+    public var selection: SpeechModelSelection {
+        .fluidAudio(id)
+    }
+
+    public init(
+        id: FluidAudioASRModelID,
+        displayName: String,
+        subtitle: String,
+        systemImageName: String,
+        approximateSizeBytes: Int64,
+        capabilities: SpeechModelCapabilities
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.subtitle = subtitle
+        self.systemImageName = systemImageName
+        self.approximateSizeBytes = approximateSizeBytes
+        self.capabilities = capabilities
+    }
+
+    public func option(availability: SpeechProviderAvailability) -> SpeechSystemModelOption {
+        SpeechSystemModelOption(
+            selection: selection,
+            displayName: displayName,
+            subtitle: subtitle,
+            systemImageName: systemImageName,
+            capabilities: capabilities,
+            availability: availability
+        )
+    }
+}
+
+public enum FluidAudioASRModelCatalog {
+    public static let parakeetTDTv3 = FluidAudioASRModelDescriptor(
+        id: .parakeetTDTv3,
+        displayName: "Parakeet TDT v3 (CoreML)",
+        subtitle: "Apple Neural Engine, 25 European languages + English, word timestamps.",
+        systemImageName: "cpu",
+        approximateSizeBytes: 620_000_000,
+        capabilities: .fluidAudioParakeetTDTv3Default
+    )
+
+    public static let parakeetTDTv2 = FluidAudioASRModelDescriptor(
+        id: .parakeetTDTv2,
+        displayName: "Parakeet TDT v2 (CoreML)",
+        subtitle: "Apple Neural Engine, English-optimized, word timestamps.",
+        systemImageName: "cpu",
+        approximateSizeBytes: 620_000_000,
+        capabilities: .fluidAudioParakeetTDTv2Default
+    )
+
+    public static let parakeetEOU = FluidAudioASRModelDescriptor(
+        id: .parakeetEOU,
+        displayName: "Parakeet EOU 120M (CoreML)",
+        subtitle: "Native low-latency English streaming with end-of-utterance detection.",
+        systemImageName: "bolt.horizontal.circle",
+        approximateSizeBytes: 250_000_000,
+        capabilities: .fluidAudioParakeetEOUDefault
+    )
+
+    public static let nemotronUnified = FluidAudioASRModelDescriptor(
+        id: .nemotronUnified,
+        displayName: "Nemotron Unified 0.6B (CoreML)",
+        subtitle: "Apple Neural Engine FastConformer-RNNT, 25 European languages, word timestamps.",
+        systemImageName: "cpu.fill",
+        approximateSizeBytes: 620_000_000,
+        capabilities: .fluidAudioNemotronUnifiedDefault
+    )
+
+    public static let senseVoice = FluidAudioASRModelDescriptor(
+        id: .senseVoice,
+        displayName: "SenseVoice Small (CoreML)",
+        subtitle: "Fast non-autoregressive ANE model for Mandarin, Cantonese, English, Japanese, and Korean.",
+        systemImageName: "globe",
+        approximateSizeBytes: 250_000_000,
+        capabilities: .fluidAudioSenseVoiceDefault
+    )
+
+    public static let all: [FluidAudioASRModelDescriptor] = [
+        parakeetTDTv3,
+        parakeetTDTv2,
+        parakeetEOU,
+        nemotronUnified,
+        senseVoice
+    ]
+
+    public static func descriptor(for id: FluidAudioASRModelID) -> FluidAudioASRModelDescriptor {
+        switch id {
+        case .parakeetTDTv3:
+            return parakeetTDTv3
+        case .parakeetTDTv2:
+            return parakeetTDTv2
+        case .parakeetEOU:
+            return parakeetEOU
+        case .nemotronUnified:
+            return nemotronUnified
+        case .senseVoice:
+            return senseVoice
+        }
+    }
 }
 
 public struct SpeechSystemModelOption: Identifiable, Hashable, Sendable {

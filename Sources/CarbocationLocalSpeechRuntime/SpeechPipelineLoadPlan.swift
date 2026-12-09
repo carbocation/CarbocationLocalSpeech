@@ -1,3 +1,4 @@
+import CarbocationFluidAudioASRRuntime
 import CarbocationLocalSpeech
 import Foundation
 
@@ -32,14 +33,16 @@ public extension LocalSpeechEngine {
         in library: SpeechModelLibrary,
         locale: Locale = .current,
         refreshingLibrary: Bool = true,
-        diarizationPlanner: any DiarizationModelLoadPlanning = CatalogDiarizationModelLoadPlanner()
+        diarizationPlanner: any DiarizationModelLoadPlanning = CatalogDiarizationModelLoadPlanner(),
+        fluidAudioConfiguration: FluidAudioASRConfiguration = FluidAudioASRConfiguration()
     ) async -> SpeechPipelineLoadPlan? {
         guard let selection = SpeechPipelineSelection(storageValue: storageValue),
               let transcription = await loadPlan(
                 from: selection.transcription.storageValue,
                 in: library,
                 locale: locale,
-                refreshingLibrary: refreshingLibrary
+                refreshingLibrary: refreshingLibrary,
+                fluidAudioConfiguration: fluidAudioConfiguration
               )
         else {
             return nil

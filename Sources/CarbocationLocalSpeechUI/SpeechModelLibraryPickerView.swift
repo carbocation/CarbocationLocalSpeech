@@ -20,6 +20,7 @@ public struct SpeechModelLibraryPickerView: View {
     private let confirmDisabled: Bool
     private let showsConfirmationFooter: Bool
     private let systemOptions: [SpeechSystemModelOption]
+    private let fluidAudioOptions: [SpeechSystemModelOption]
     private let curatedCatalog: [CuratedSpeechModel]
     private let labelPolicy: SpeechModelPickerLabelPolicy
     private let physicalMemoryBytes: UInt64
@@ -46,6 +47,7 @@ public struct SpeechModelLibraryPickerView: View {
         confirmDisabled: Bool = false,
         showsConfirmationFooter: Bool = true,
         systemOptions: [SpeechSystemModelOption] = [],
+        fluidAudioOptions: [SpeechSystemModelOption] = [],
         curatedCatalog: [CuratedSpeechModel] = CuratedSpeechModelCatalog.all,
         labelPolicy: SpeechModelPickerLabelPolicy = .default,
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
@@ -63,6 +65,7 @@ public struct SpeechModelLibraryPickerView: View {
         self.confirmDisabled = confirmDisabled
         self.showsConfirmationFooter = showsConfirmationFooter
         self.systemOptions = systemOptions
+        self.fluidAudioOptions = fluidAudioOptions
         self.curatedCatalog = curatedCatalog
         self.labelPolicy = labelPolicy
         self.physicalMemoryBytes = physicalMemoryBytes
@@ -74,8 +77,38 @@ public struct SpeechModelLibraryPickerView: View {
         self.onLibraryChanged = onLibraryChanged
     }
 
+    private var displayedSystemOptions: [SpeechSystemModelOption] {
+        systemOptions.filter { option in
+            if case .fluidAudio = option.selection {
+                return false
+            }
+            return true
+        }
+    }
+
+    private var displayedFluidAudioOptions: [SpeechSystemModelOption] {
+        var combined: [SpeechSystemModelOption] = []
+        var seen = Set<SpeechModelSelection>()
+        for option in fluidAudioOptions {
+            if seen.insert(option.selection).inserted {
+                combined.append(option)
+            }
+        }
+        for option in systemOptions {
+            if case .fluidAudio = option.selection,
+               seen.insert(option.selection).inserted {
+                combined.append(option)
+            }
+        }
+        return combined
+    }
+
+    private var allProviderOptions: [SpeechSystemModelOption] {
+        displayedSystemOptions + displayedFluidAudioOptions
+    }
+
     private var selectedSystemOption: SpeechSystemModelOption? {
-        systemOptions.first { $0.selection.storageValue == selectionStorageValue }
+        allProviderOptions.first { $0.selection.storageValue == selectionStorageValue }
     }
 
     private var selectedInstalledModel: InstalledSpeechModel? {
@@ -102,8 +135,12 @@ public struct SpeechModelLibraryPickerView: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if !systemOptions.isEmpty {
+                    if !displayedSystemOptions.isEmpty {
                         systemProviderSection
+                        Divider()
+                    }
+                    if !displayedFluidAudioOptions.isEmpty {
+                        fluidAudioProviderSection
                         Divider()
                     }
                     installedSection
@@ -199,10 +236,16 @@ public struct SpeechModelLibraryPickerView: View {
     }
 
     private var headerSubtitle: String {
-        if systemOptions.isEmpty {
+        switch (displayedSystemOptions.isEmpty, displayedFluidAudioOptions.isEmpty) {
+        case (true, true):
             return "Installed Whisper models, curated downloads, Hugging Face URLs, HTTPS URLs, and local .bin imports."
+        case (false, true):
+            return "System providers, installed Whisper models, curated downloads, Hugging Face URLs, HTTPS URLs, and local .bin imports."
+        case (true, false):
+            return "Neural Engine models (Parakeet, Nemotron & SenseVoice), installed Whisper models, curated downloads, and local .bin imports."
+        case (false, false):
+            return "System providers, Neural Engine models (Parakeet, Nemotron & SenseVoice), installed Whisper models, and local .bin imports."
         }
-        return "System providers, installed Whisper models, curated downloads, Hugging Face URLs, HTTPS URLs, and local .bin imports."
     }
 
     @ViewBuilder
@@ -211,7 +254,19 @@ public struct SpeechModelLibraryPickerView: View {
             Text("System Providers")
                 .font(.headline)
 
-            ForEach(systemOptions) { option in
+            ForEach(displayedSystemOptions) { option in
+                systemProviderRow(option)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var fluidAudioProviderSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Neural Engine Models (FluidAudio)")
+                .font(.headline)
+
+            ForEach(displayedFluidAudioOptions) { option in
                 systemProviderRow(option)
             }
         }
@@ -766,15 +821,19 @@ public struct SpeechModelLibraryPickerView: View {
 
     private func normalizeSelection(using snapshot: SpeechModelLibrarySnapshot) {
         if selectionStorageValue.isEmpty {
-            selectionStorageValue = systemOptions.first?.selection.storageValue
+            selectionStorageValue = allProviderOptions.first?.selection.storageValue
                 ?? snapshot.models.first.map { SpeechModelSelection.installed($0.id).storageValue }
                 ?? ""
         } else if selectedSystemOption == nil && snapshot.model(id: selectionStorageValue) == nil {
             if case .system = SpeechModelSelection(storageValue: selectionStorageValue),
-               systemOptions.isEmpty {
+               displayedSystemOptions.isEmpty {
                 return
             }
-            selectionStorageValue = systemOptions.first?.selection.storageValue
+            if case .fluidAudio = SpeechModelSelection(storageValue: selectionStorageValue),
+               displayedFluidAudioOptions.isEmpty {
+                return
+            }
+            selectionStorageValue = allProviderOptions.first?.selection.storageValue
                 ?? snapshot.models.first.map { SpeechModelSelection.installed($0.id).storageValue }
                 ?? ""
         }

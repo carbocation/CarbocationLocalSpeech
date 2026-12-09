@@ -430,7 +430,7 @@ final class CarbocationDiarizationRuntimeTests: XCTestCase {
     }
 
     func testStreamingDiarizerMapsModelInstallProgress() {
-        let progress = FluidAudioModelInstallDiagnostics.mapProgress(DownloadUtils.DownloadProgress(
+        let progress = FluidAudioModelInstallDiagnostics.mapProgress(DownloadProgress(
             fractionCompleted: 0.25,
             phase: .downloading(completedFiles: 1, totalFiles: 4)
         ))

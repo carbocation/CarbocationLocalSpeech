@@ -347,7 +347,7 @@ private struct CLSSmokeRootView: View {
             .task {
                 refreshWERState()
                 librarySnapshot = await library.refresh()
-                systemOptions = await LocalSpeechEngine.systemModelOptions(locale: .current)
+                systemOptions = await LocalSpeechEngine.providerModelOptions(locale: .current)
             }
             .onDisappear {
                 cancelFileTranscription(updateStatus: false)
@@ -1277,6 +1277,8 @@ private struct CLSSmokeRootView: View {
                 statusMessage = "Loading Whisper model. First run can take a few seconds..."
             case .system:
                 statusMessage = "Loading selected provider..."
+            case .fluidAudio:
+                statusMessage = "Loading FluidAudio CoreML model. First run downloads and compiles on ANE..."
             }
 
             let loaded = try await LocalSpeechEngine.shared.load(
@@ -1950,6 +1952,12 @@ private struct CLSSmokeRootView: View {
                 isAvailable: true,
                 message: "Apple SpeechDetector available.",
                 diagnosticValue: "available:apple-speechdetector"
+            )
+        case .fluidAudio(let id):
+            return CLSSmokeVADAvailability(
+                isAvailable: true,
+                message: "FluidAudio \(FluidAudioASRModelCatalog.descriptor(for: id).displayName) uses built-in energy/EOU voice activity detection.",
+                diagnosticValue: "available:fluid-audio-\(id.rawValue)"
             )
         }
     }

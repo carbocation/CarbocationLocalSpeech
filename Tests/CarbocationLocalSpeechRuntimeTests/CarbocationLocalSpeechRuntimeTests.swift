@@ -1398,7 +1398,7 @@ final class CarbocationLocalSpeechRuntimeTests: XCTestCase {
         XCTAssertTrue(installed.supportsTranslation)
         XCTAssertTrue(installed.supportsWordTimestamps)
         XCTAssertFalse(system.supportsTranslation)
-        XCTAssertFalse(system.supportsWordTimestamps)
+        XCTAssertTrue(system.supportsWordTimestamps)
     }
 
     func testLoadPlanReturnsNilForInvalidStorageValue() async throws {
@@ -1587,6 +1587,75 @@ final class CarbocationLocalSpeechRuntimeTests: XCTestCase {
         let options = await LocalSpeechEngine.systemModelOptions(locale: Locale(identifier: "en_US"))
         for option in options {
             XCTAssertEqual(option.id, option.selection.storageValue)
+        }
+    }
+
+    func testFluidAudioCapabilitiesAndLoadPlans() async throws {
+        let root = try makeTemporaryDirectory()
+        let library = SpeechModelLibrary(root: root.appendingPathComponent("SpeechModels", isDirectory: true))
+        let isolatedFluidRoot = root.appendingPathComponent("FluidAudioASR", isDirectory: true)
+
+        let parakeetV3Caps = await LocalSpeechEngine.capabilities(for: .fluidAudio(.parakeetTDTv3), in: library)
+        let parakeetEOUCaps = await LocalSpeechEngine.capabilities(for: .fluidAudio(.parakeetEOU), in: library)
+        let nemotronCaps = await LocalSpeechEngine.capabilities(for: .fluidAudio(.nemotronUnified), in: library)
+        let senseVoiceCaps = await LocalSpeechEngine.capabilities(for: .fluidAudio(.senseVoice), in: library)
+
+        XCTAssertTrue(parakeetV3Caps.supportsWordTimestamps)
+        XCTAssertTrue(parakeetV3Caps.supportsLanguageDetection)
+        XCTAssertTrue(parakeetV3Caps.supportsCoreMLAcceleration)
+        XCTAssertFalse(parakeetV3Caps.supportsTranslation)
+
+        XCTAssertFalse(parakeetEOUCaps.supportsWordTimestamps)
+        XCTAssertTrue(parakeetEOUCaps.supportsLiveTranscription)
+
+        XCTAssertTrue(nemotronCaps.supportsWordTimestamps)
+        XCTAssertTrue(nemotronCaps.supportsLanguageDetection)
+
+        XCTAssertFalse(senseVoiceCaps.supportsWordTimestamps)
+        XCTAssertTrue(senseVoiceCaps.supportsLanguageDetection)
+
+        let fluidOptions = LocalSpeechEngine.fluidAudioModelOptions()
+        let combinedOptions = await LocalSpeechEngine.providerModelOptions(locale: Locale(identifier: "en_US"))
+        XCTAssertGreaterThanOrEqual(combinedOptions.count, fluidOptions.count)
+
+        #if arch(arm64)
+        let loadPlan = await LocalSpeechEngine.loadPlan(
+            from: FluidAudioASRModelID.parakeetTDTv3.rawValue,
+            in: library
+        )
+        XCTAssertEqual(loadPlan?.selection, .fluidAudio(.parakeetTDTv3))
+        XCTAssertEqual(loadPlan?.capabilities, .fluidAudioParakeetTDTv3Default)
+
+        let pipelineSelection = SpeechPipelineSelection(
+            transcription: .fluidAudio(.parakeetTDTv3),
+            diarization: SpeechDiarizationSelection(
+                file: .fluidAudio(.offline),
+                streaming: .fluidAudio(.streamingSortformer)
+            )
+        )
+        let pipelinePlan = await LocalSpeechEngine.pipelineLoadPlan(
+            from: pipelineSelection.storageValue,
+            in: library
+        )
+        XCTAssertEqual(pipelinePlan?.selection, pipelineSelection)
+        XCTAssertEqual(pipelinePlan?.transcription.selection, .fluidAudio(.parakeetTDTv3))
+        XCTAssertTrue(pipelinePlan?.capabilities.supportsFileDiarization == true)
+        XCTAssertTrue(pipelinePlan?.capabilities.supportsStreamingDiarization == true)
+        #endif
+
+        let engine = LocalSpeechEngine()
+        do {
+            _ = try await engine.load(
+                selection: .fluidAudio(.parakeetEOU),
+                from: library,
+                options: SpeechLoadOptions(
+                    installSystemAssetsIfNeeded: false,
+                    installFluidAudioAssetsIfNeeded: false,
+                    fluidAudioModelsDirectory: isolatedFluidRoot
+                )
+            )
+            XCTFail("Expected load to fail when assets are missing and installFluidAudioAssetsIfNeeded is false")
+        } catch LocalSpeechEngineError.providerFailed {
         }
     }
 
