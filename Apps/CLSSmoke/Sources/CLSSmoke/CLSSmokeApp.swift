@@ -311,6 +311,7 @@ private struct CLSSmokeRootView: View {
     @State private var activeFileTranscriptionID: UUID?
     @State private var werHypotheses: [CLSSmokeWERApproach: String] = [:]
     @State private var werReports: [CLSSmokeWERApproach: CLSSmokeWERReport] = [:]
+    @State private var modelBenchmarkRuns: [CLSSmokeModelBenchmarkRun] = []
     @State private var werReferenceWordCount = 0
     @State private var currentTranscriptWERReport: CLSSmokeWERReport?
     @State private var lastCurrentTranscriptWERUpdateDate = Date.distantPast
@@ -970,10 +971,11 @@ private struct CLSSmokeRootView: View {
 
                 Spacer()
 
-                if !werReports.isEmpty {
+                if !werReports.isEmpty || !modelBenchmarkRuns.isEmpty {
                     Button {
                         werHypotheses.removeAll(keepingCapacity: true)
                         werReports.removeAll(keepingCapacity: true)
+                        modelBenchmarkRuns.removeAll(keepingCapacity: true)
                     } label: {
                         Label("Clear", systemImage: "trash")
                     }
@@ -1025,6 +1027,52 @@ private struct CLSSmokeRootView: View {
                 Text("Paste original text to compare the current transcript and completed runs.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            if !modelBenchmarkRuns.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Model Comparison")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    ForEach(modelBenchmarkRuns) { run in
+                        let runWER = werReferenceWordCount > 0
+                            ? CLSSmokeWERCalculator.report(
+                                referenceText: werReferenceText,
+                                hypothesisText: run.hypothesisText
+                            )
+                            : nil
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(run.key.modelDisplayName)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                Text(run.key.approach.displayName)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if let speed = run.speedSummaryText {
+                                    Text(speed)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            HStack(spacing: 8) {
+                                if let runWER {
+                                    Text(runWER.summaryText)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                if run.wordTimestampCount > 0 {
+                                    Text("\(run.wordTimestampCount) word timestamps")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         .padding(.horizontal, 20)
@@ -1371,9 +1419,14 @@ private struct CLSSmokeRootView: View {
                 appendAnalysisEvent(event)
                 if case .completed(let result) = event,
                    let transcript = result.speakerAttributedTranscript ?? result.transcript {
+                    let wordTimestampCount = transcript.segments.reduce(0) { $0 + $1.words.count }
                     recordWER(
                         approach: liveWERApproach(for: vadMode),
-                        hypothesisText: transcript.text
+                        modelDisplayName: loaded.displayName,
+                        hypothesisText: transcript.text,
+                        audioDuration: transcript.duration,
+                        processingDuration: nil,
+                        wordTimestampCount: wordTimestampCount
                     )
                 }
             }
@@ -1818,7 +1871,15 @@ private struct CLSSmokeRootView: View {
                 segmentCount: transcript.segments.count
             )))
             appendEvent(.completed(transcript))
-            recordWER(approach: .fileTranscription, hypothesisText: transcript.text)
+            let wordTimestampCount = transcript.segments.reduce(0) { $0 + $1.words.count }
+            recordWER(
+                approach: .fileTranscription,
+                modelDisplayName: loaded.displayName,
+                hypothesisText: transcript.text,
+                audioDuration: audioDuration > 0 ? audioDuration : nil,
+                processingDuration: processingDuration,
+                wordTimestampCount: wordTimestampCount
+            )
 
             finishFileTranscription(
                 id: id,
@@ -2148,8 +2209,29 @@ private struct CLSSmokeRootView: View {
         }
     }
 
-    private func recordWER(approach: CLSSmokeWERApproach, hypothesisText: String) {
+    private func recordWER(
+        approach: CLSSmokeWERApproach,
+        modelDisplayName: String,
+        hypothesisText: String,
+        audioDuration: TimeInterval?,
+        processingDuration: TimeInterval?,
+        wordTimestampCount: Int
+    ) {
         werHypotheses[approach] = hypothesisText
+        let key = CLSSmokeModelBenchmarkRun.Key(modelDisplayName: modelDisplayName, approach: approach)
+        let entry = CLSSmokeModelBenchmarkRun(
+            key: key,
+            hypothesisText: hypothesisText,
+            audioDuration: audioDuration,
+            processingDuration: processingDuration,
+            wordTimestampCount: wordTimestampCount,
+            recordedAt: Date()
+        )
+        if let existingIndex = modelBenchmarkRuns.firstIndex(where: { $0.key == key }) {
+            modelBenchmarkRuns[existingIndex] = entry
+        } else {
+            modelBenchmarkRuns.append(entry)
+        }
         refreshWERReports()
     }
 

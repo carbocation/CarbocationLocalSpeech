@@ -37,7 +37,10 @@ public struct WhisperBenchmarkConfiguration: Hashable, Sendable {
 }
 
 public enum WhisperBenchmarkRunner {
-    public static func run(configuration: WhisperBenchmarkConfiguration) async throws -> WhisperBenchmarkReport {
+    public static func run(
+        configuration: WhisperBenchmarkConfiguration,
+        fixture customFixture: KnownSpeechFixture? = nil
+    ) async throws -> WhisperBenchmarkReport {
         guard let resolved = try await WhisperBenchmarkModelResolver.resolve(
             explicitModelPath: configuration.explicitModelPath,
             libraryRootPath: configuration.libraryRootPath,
@@ -47,7 +50,7 @@ public enum WhisperBenchmarkRunner {
             throw WhisperBenchmarkError.missingModelSelection
         }
 
-        let fixture = try KnownSpeechFixture.jfk()
+        let fixture = try customFixture ?? KnownSpeechFixture.jfk()
         let (preparedAudio, audioPreparationSeconds) = try await measure {
             try await AudioResampler16kMono().prepareFile(at: fixture.audioURL)
         }

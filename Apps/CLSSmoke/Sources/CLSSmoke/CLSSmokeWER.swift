@@ -50,6 +50,31 @@ enum CLSSmokeWERApproach: String, CaseIterable, Hashable, Identifiable {
     }
 }
 
+struct CLSSmokeModelBenchmarkRun: Hashable, Identifiable {
+    struct Key: Hashable {
+        var modelDisplayName: String
+        var approach: CLSSmokeWERApproach
+    }
+
+    var key: Key
+    var hypothesisText: String
+    var audioDuration: TimeInterval?
+    var processingDuration: TimeInterval?
+    var wordTimestampCount: Int
+    var recordedAt: Date
+
+    var id: Key { key }
+
+    var speedSummaryText: String? {
+        guard let processingDuration, processingDuration > 0 else { return nil }
+        if let audioDuration, audioDuration > 0 {
+            let speedFactor = audioDuration / processingDuration
+            return String(format: "%.2fs (%.1fx)", processingDuration, speedFactor)
+        }
+        return String(format: "%.2fs", processingDuration)
+    }
+}
+
 enum CLSSmokeWERCalculator {
     static let maximumComparedWords = 4_000
     private static let maximumComparisonCells = 1_000_000

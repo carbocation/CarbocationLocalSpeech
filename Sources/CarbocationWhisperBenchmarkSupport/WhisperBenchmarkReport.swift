@@ -44,6 +44,28 @@ public struct WhisperBenchmarkConfigurationSummary: Codable, Hashable, Sendable 
     public var useMetal: Bool
     public var useCoreML: Bool
     public var suppressNativeLogs: Bool
+
+    public init(
+        explicitModelPath: String?,
+        libraryRootPath: String?,
+        variant: String?,
+        iterations: Int,
+        warmups: Int,
+        threadCount: Int32?,
+        useMetal: Bool,
+        useCoreML: Bool,
+        suppressNativeLogs: Bool
+    ) {
+        self.explicitModelPath = explicitModelPath
+        self.libraryRootPath = libraryRootPath
+        self.variant = variant
+        self.iterations = iterations
+        self.warmups = warmups
+        self.threadCount = threadCount
+        self.useMetal = useMetal
+        self.useCoreML = useCoreML
+        self.suppressNativeLogs = suppressNativeLogs
+    }
 }
 
 public struct WhisperBenchmarkRuntimeSummary: Codable, Hashable, Sendable {
@@ -56,6 +78,28 @@ public struct WhisperBenchmarkRuntimeSummary: Codable, Hashable, Sendable {
     public var expectedCoreMLEncoderPath: String?
     public var expectedCoreMLEncoderExists: Bool
     public var expectedCoreMLActive: Bool
+
+    public init(
+        backendStatus: String,
+        backendStatusDescription: String,
+        systemInfo: String,
+        coreMLCompiledIn: Bool,
+        coreMLRequested: Bool,
+        modelDeclaresCoreMLEncoder: Bool,
+        expectedCoreMLEncoderPath: String?,
+        expectedCoreMLEncoderExists: Bool,
+        expectedCoreMLActive: Bool
+    ) {
+        self.backendStatus = backendStatus
+        self.backendStatusDescription = backendStatusDescription
+        self.systemInfo = systemInfo
+        self.coreMLCompiledIn = coreMLCompiledIn
+        self.coreMLRequested = coreMLRequested
+        self.modelDeclaresCoreMLEncoder = modelDeclaresCoreMLEncoder
+        self.expectedCoreMLEncoderPath = expectedCoreMLEncoderPath
+        self.expectedCoreMLEncoderExists = expectedCoreMLEncoderExists
+        self.expectedCoreMLActive = expectedCoreMLActive
+    }
 }
 
 public struct WhisperBenchmarkModelSummary: Codable, Hashable, Sendable {
@@ -65,6 +109,22 @@ public struct WhisperBenchmarkModelSummary: Codable, Hashable, Sendable {
     public var primaryWeightsPath: String
     public var libraryRootPath: String
     public var assetRoles: [String]
+
+    public init(
+        id: UUID,
+        displayName: String,
+        variant: String?,
+        primaryWeightsPath: String,
+        libraryRootPath: String,
+        assetRoles: [String]
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.variant = variant
+        self.primaryWeightsPath = primaryWeightsPath
+        self.libraryRootPath = libraryRootPath
+        self.assetRoles = assetRoles
+    }
 }
 
 public struct WhisperBenchmarkFixtureSummary: Codable, Hashable, Sendable {
@@ -73,6 +133,20 @@ public struct WhisperBenchmarkFixtureSummary: Codable, Hashable, Sendable {
     public var language: String
     public var durationSeconds: Double
     public var referenceWordCount: Int
+
+    public init(
+        name: String,
+        audioPath: String,
+        language: String,
+        durationSeconds: Double,
+        referenceWordCount: Int
+    ) {
+        self.name = name
+        self.audioPath = audioPath
+        self.language = language
+        self.durationSeconds = durationSeconds
+        self.referenceWordCount = referenceWordCount
+    }
 }
 
 public struct WhisperBenchmarkTimingSummary: Codable, Hashable, Sendable {
@@ -86,6 +160,30 @@ public struct WhisperBenchmarkTimingSummary: Codable, Hashable, Sendable {
     public var bestWarmTranscriptionSeconds: Double
     public var medianWarmRealTimeFactor: Double
     public var bestWarmRealTimeFactor: Double
+
+    public init(
+        audioPreparationSeconds: Double,
+        loadSeconds: Double,
+        contextInitSeconds: Double,
+        firstTranscriptionSeconds: Double,
+        warmupTranscriptionSeconds: [Double],
+        warmTranscriptionSeconds: [Double],
+        medianWarmTranscriptionSeconds: Double,
+        bestWarmTranscriptionSeconds: Double,
+        medianWarmRealTimeFactor: Double,
+        bestWarmRealTimeFactor: Double
+    ) {
+        self.audioPreparationSeconds = audioPreparationSeconds
+        self.loadSeconds = loadSeconds
+        self.contextInitSeconds = contextInitSeconds
+        self.firstTranscriptionSeconds = firstTranscriptionSeconds
+        self.warmupTranscriptionSeconds = warmupTranscriptionSeconds
+        self.warmTranscriptionSeconds = warmTranscriptionSeconds
+        self.medianWarmTranscriptionSeconds = medianWarmTranscriptionSeconds
+        self.bestWarmTranscriptionSeconds = bestWarmTranscriptionSeconds
+        self.medianWarmRealTimeFactor = medianWarmRealTimeFactor
+        self.bestWarmRealTimeFactor = bestWarmRealTimeFactor
+    }
 }
 
 public struct WhisperBenchmarkWERSummary: Codable, Hashable, Sendable {
@@ -96,6 +194,24 @@ public struct WhisperBenchmarkWERSummary: Codable, Hashable, Sendable {
     public var hypothesisWordCount: Int
     public var wordErrorRate: Double?
     public var summaryText: String
+
+    public init(
+        substitutions: Int,
+        deletions: Int,
+        insertions: Int,
+        referenceWordCount: Int,
+        hypothesisWordCount: Int,
+        wordErrorRate: Double?,
+        summaryText: String
+    ) {
+        self.substitutions = substitutions
+        self.deletions = deletions
+        self.insertions = insertions
+        self.referenceWordCount = referenceWordCount
+        self.hypothesisWordCount = hypothesisWordCount
+        self.wordErrorRate = wordErrorRate
+        self.summaryText = summaryText
+    }
 }
 
 public enum WhisperBenchmarkJSON {

@@ -379,7 +379,12 @@ let package = Package(
         ),
         .executableTarget(
             name: "CLSSBenchmark",
-            dependencies: ["CarbocationWhisperBenchmarkSupport"]
+            dependencies: [
+                "CarbocationLocalSpeech",
+                "CarbocationAppleSpeechRuntime",
+                "CarbocationFluidAudioASRRuntime",
+                "CarbocationWhisperBenchmarkSupport"
+            ]
         ),
         .testTarget(
             name: "CarbocationLocalSpeechTests",

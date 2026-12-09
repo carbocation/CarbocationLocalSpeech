@@ -2,7 +2,6 @@ import CarbocationWhisperBenchmarkSupport
 import Darwin
 import Foundation
 
-@main
 struct CLSSBenchmarkMain {
     static func main() async {
         do {
@@ -25,9 +24,21 @@ struct CLSSBenchmarkMain {
                 return
             }
 
+            let fluidAudioValue = parser.optionalValue(for: "--fluid-audio")
+            if fluidAudioValue?.lowercased() == "list" {
+                try parser.finish()
+                print("Supported --fluid-audio models:\n\(FluidAudioBenchmarkModelAlias.formattedList)")
+                return
+            }
+
+            let useAppleSpeech = parser.consume("--apple-speech")
             let explicitModelPath = parser.optionalValue(for: "--model")
             let libraryRootPath = parser.optionalValue(for: "--library-root")
+            let modelsRootPath = parser.optionalValue(for: "--models-root")
             let variant = parser.optionalValue(for: "--variant") ?? "small.en"
+            let audioPath = parser.optionalValue(for: "--audio")
+            let referenceArgument = parser.optionalValue(for: "--reference")
+            let languageOverride = parser.optionalValue(for: "--language")
             let iterations = try parser.optionalInt(for: "--iterations") ?? 5
             let warmups = try parser.optionalInt(for: "--warmups") ?? 1
             let threadCount = try parser.optionalInt(for: "--threads").map(Int32.init)
@@ -38,17 +49,55 @@ struct CLSSBenchmarkMain {
             let suppressNativeLogs = !parser.consume("--native-logs")
             try parser.finish()
 
-            let report = try await WhisperBenchmarkRunner.run(configuration: WhisperBenchmarkConfiguration(
-                explicitModelPath: explicitModelPath,
-                libraryRootPath: libraryRootPath,
-                variant: variant,
-                iterations: iterations,
-                warmups: warmups,
-                threadCount: threadCount ?? 4,
-                useMetal: useMetal,
-                useCoreML: useCoreML,
-                suppressNativeLogs: suppressNativeLogs
-            ))
+            let selectedBackends = [
+                fluidAudioValue != nil,
+                useAppleSpeech,
+                explicitModelPath != nil || libraryRootPath != nil
+            ].filter { $0 }.count
+            if selectedBackends > 1 {
+                throw BenchmarkCLIError.conflictingBackends
+            }
+
+            let fixture = try resolveFixture(
+                audioPath: audioPath,
+                referenceArgument: referenceArgument,
+                languageOverride: languageOverride
+            )
+
+            let report: WhisperBenchmarkReport
+            if let fluidAudioValue {
+                guard let modelID = FluidAudioBenchmarkModelAlias.resolve(fluidAudioValue) else {
+                    throw BenchmarkCLIError.unknownFluidAudioModel(fluidAudioValue)
+                }
+                report = try await MultiBackendBenchmarkRunner.runFluidAudio(
+                    model: modelID,
+                    modelsRootPath: modelsRootPath,
+                    fixture: fixture,
+                    iterations: iterations,
+                    warmups: warmups
+                )
+            } else if useAppleSpeech {
+                report = try await MultiBackendBenchmarkRunner.runAppleSpeech(
+                    fixture: fixture,
+                    iterations: iterations,
+                    warmups: warmups
+                )
+            } else {
+                report = try await WhisperBenchmarkRunner.run(
+                    configuration: WhisperBenchmarkConfiguration(
+                        explicitModelPath: explicitModelPath,
+                        libraryRootPath: libraryRootPath,
+                        variant: variant,
+                        iterations: iterations,
+                        warmups: warmups,
+                        threadCount: threadCount ?? 4,
+                        useMetal: useMetal,
+                        useCoreML: useCoreML,
+                        suppressNativeLogs: suppressNativeLogs
+                    ),
+                    fixture: fixture
+                )
+            }
 
             if let outputPath {
                 try write(report: report, to: outputPath)
@@ -74,15 +123,63 @@ struct CLSSBenchmarkMain {
     Usage:
       clss-benchmark --library-root <SpeechModels> [--variant small.en] [--iterations 5] [--warmups 1] [--output report.json]
       clss-benchmark --model <path/to/ggml-model.bin> [--iterations 5] [--warmups 1] [--output report.json]
-      clss-benchmark compare --baseline baseline.json --candidate coreml.json
+      clss-benchmark --fluid-audio <model|list> [--models-root <dir>] [--iterations 5] [--warmups 1] [--output report.json]
+      clss-benchmark --apple-speech [--iterations 5] [--warmups 1] [--output report.json]
+      clss-benchmark compare --baseline baseline.json --candidate candidate.json
 
     Options:
-      --threads <n>       Thread count for whisper.cpp decoding. Defaults to 4.
-      --no-metal          Disable Metal/GPU backend.
-      --coreml            Mark the report as an explicitly requested CoreML run.
-      --native-logs       Let whisper.cpp native logs print during the run.
-      --json              Print the JSON report to stdout.
+      --audio <path>        Audio file to benchmark (defaults to bundled JFK sample).
+      --reference <val>     Reference transcript text or path to a UTF-8 .txt file for WER.
+      --language <code>     BCP-47 language code override (defaults to 'en' for JFK).
+      --models-root <dir>   Custom cache directory for --fluid-audio models.
+      --threads <n>         Thread count for whisper.cpp decoding. Defaults to 4.
+      --no-metal            Disable Metal/GPU backend (Whisper only).
+      --coreml              Mark the report as an explicitly requested CoreML run (Whisper only).
+      --native-logs         Let whisper.cpp native logs print during the run.
+      --json                Print the JSON report to stdout.
+
+    FluidAudio models (--fluid-audio):
+    \(FluidAudioBenchmarkModelAlias.formattedList)
     """
+
+    private static func resolveFixture(
+        audioPath: String?,
+        referenceArgument: String?,
+        languageOverride: String?
+    ) throws -> KnownSpeechFixture {
+        guard let audioPath else {
+            var jfk = try KnownSpeechFixture.jfk()
+            if let referenceArgument {
+                jfk.referenceText = try loadReferenceText(referenceArgument)
+            }
+            if let languageOverride {
+                jfk.language = languageOverride
+            }
+            return jfk
+        }
+
+        let audioURL = URL(fileURLWithPath: expandedPath(audioPath))
+        guard FileManager.default.fileExists(atPath: audioURL.path) else {
+            throw BenchmarkCLIError.missingAudioFile(audioURL.path)
+        }
+        let referenceText = try referenceArgument.map(loadReferenceText) ?? ""
+        return KnownSpeechFixture(
+            name: audioURL.deletingPathExtension().lastPathComponent,
+            audioURL: audioURL,
+            referenceText: referenceText,
+            language: languageOverride ?? "en"
+        )
+    }
+
+    private static func loadReferenceText(_ value: String) throws -> String {
+        let candidatePath = expandedPath(value)
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: candidatePath, isDirectory: &isDirectory), !isDirectory.boolValue {
+            return try String(contentsOfFile: candidatePath, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     private static func write(report: WhisperBenchmarkReport, to path: String) throws {
         let url = URL(fileURLWithPath: expandedPath(path))
@@ -155,6 +252,9 @@ private enum BenchmarkCLIError: LocalizedError {
     case missingValue(String)
     case invalidInteger(String, String)
     case unknownArgument(String)
+    case conflictingBackends
+    case unknownFluidAudioModel(String)
+    case missingAudioFile(String)
 
     var errorDescription: String? {
         switch self {
@@ -164,6 +264,14 @@ private enum BenchmarkCLIError: LocalizedError {
             return "\(flag) expects a non-negative integer, got '\(value)'."
         case .unknownArgument(let argument):
             return "Unknown argument '\(argument)'."
+        case .conflictingBackends:
+            return "Specify only one backend: --model/--library-root (Whisper), --fluid-audio, or --apple-speech."
+        case .unknownFluidAudioModel(let value):
+            return "Unknown --fluid-audio model '\(value)'. Run 'clss-benchmark --fluid-audio list' to view options."
+        case .missingAudioFile(let path):
+            return "Audio file not found: \(path)"
         }
     }
 }
+
+await CLSSBenchmarkMain.main()
