@@ -1597,7 +1597,10 @@ final class CarbocationLocalSpeechRuntimeTests: XCTestCase {
 
         let parakeetV3Caps = await LocalSpeechEngine.capabilities(for: .fluidAudio(.parakeetTDTv3), in: library)
         let parakeetEOUCaps = await LocalSpeechEngine.capabilities(for: .fluidAudio(.parakeetEOU), in: library)
+        let cohereNanoCaps = await LocalSpeechEngine.capabilities(for: .fluidAudio(.cohereTranscribe2Nano), in: library)
+        let cohereFullCaps = await LocalSpeechEngine.capabilities(for: .fluidAudio(.cohereTranscribe2), in: library)
         let nemotronCaps = await LocalSpeechEngine.capabilities(for: .fluidAudio(.nemotronUnified), in: library)
+        let nemotronLiteCaps = await LocalSpeechEngine.capabilities(for: .fluidAudio(.nemotronTranscribeLite), in: library)
         let senseVoiceCaps = await LocalSpeechEngine.capabilities(for: .fluidAudio(.senseVoice), in: library)
 
         XCTAssertTrue(parakeetV3Caps.supportsWordTimestamps)
@@ -1608,8 +1611,16 @@ final class CarbocationLocalSpeechRuntimeTests: XCTestCase {
         XCTAssertFalse(parakeetEOUCaps.supportsWordTimestamps)
         XCTAssertTrue(parakeetEOUCaps.supportsLiveTranscription)
 
+        XCTAssertFalse(cohereNanoCaps.supportsWordTimestamps)
+        XCTAssertTrue(cohereNanoCaps.supportsLanguageDetection)
+        XCTAssertEqual(cohereNanoCaps.supportedLanguages.count, 14)
+        XCTAssertEqual(cohereFullCaps, cohereNanoCaps)
+
         XCTAssertTrue(nemotronCaps.supportsWordTimestamps)
         XCTAssertTrue(nemotronCaps.supportsLanguageDetection)
+
+        XCTAssertTrue(nemotronLiteCaps.supportsWordTimestamps)
+        XCTAssertTrue(nemotronLiteCaps.supportsCoreMLAcceleration)
 
         XCTAssertFalse(senseVoiceCaps.supportsWordTimestamps)
         XCTAssertTrue(senseVoiceCaps.supportsLanguageDetection)

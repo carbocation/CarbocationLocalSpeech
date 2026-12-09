@@ -9,6 +9,9 @@ public enum FluidAudioASRModelID: String, Codable, Hashable, Sendable, CaseItera
     case parakeetTDTv2 = "asr.fluid-audio.parakeet-tdt-v2"
     case parakeetEOU = "asr.fluid-audio.parakeet-eou"
     case nemotronUnified = "asr.fluid-audio.nemotron-unified"
+    case nemotronTranscribeLite = "asr.fluid-audio.nemotron-3.5-transcribe-lite"
+    case cohereTranscribe2Nano = "asr.fluid-audio.cohere-transcribe-2-nano"
+    case cohereTranscribe2 = "asr.fluid-audio.cohere-transcribe-2"
     case senseVoice = "asr.fluid-audio.sensevoice-small"
 }
 
@@ -278,6 +281,33 @@ public struct SpeechModelCapabilities: Codable, Hashable, Sendable {
         supportsCoreMLAcceleration: true,
         supportedLanguages: ["zh", "en", "yue", "ja", "ko"]
     )
+
+    public static let fluidAudioCohereTranscribe2Default = SpeechModelCapabilities(
+        supportsFileTranscription: true,
+        supportsLiveTranscription: true,
+        supportsDictationPreset: true,
+        supportsTranslation: false,
+        supportsWordTimestamps: false,
+        supportsLanguageDetection: true,
+        supportsDiarization: false,
+        supportsCoreMLAcceleration: true,
+        supportedLanguages: [
+            "en", "fr", "de", "es", "it", "pt", "nl", "pl",
+            "el", "ar", "ja", "zh", "vi", "ko"
+        ]
+    )
+
+    public static let fluidAudioNemotronTranscribeLiteDefault = SpeechModelCapabilities(
+        supportsFileTranscription: true,
+        supportsLiveTranscription: true,
+        supportsDictationPreset: true,
+        supportsTranslation: false,
+        supportsWordTimestamps: true,
+        supportsLanguageDetection: true,
+        supportsDiarization: false,
+        supportsCoreMLAcceleration: true,
+        supportedLanguages: []
+    )
 }
 
 public struct FluidAudioASRModelDescriptor: Identifiable, Hashable, Sendable {
@@ -357,6 +387,33 @@ public enum FluidAudioASRModelCatalog {
         capabilities: .fluidAudioNemotronUnifiedDefault
     )
 
+    public static let nemotronTranscribeLite = FluidAudioASRModelDescriptor(
+        id: .nemotronTranscribeLite,
+        displayName: "Nemotron 3.5 Transcribe Lite (CoreML)",
+        subtitle: "Fast 40 ms CTC word timestamps without the LLM (macOS 15+ / iOS 18+).",
+        systemImageName: "bolt.fill",
+        approximateSizeBytes: 1_300_000_000,
+        capabilities: .fluidAudioNemotronTranscribeLiteDefault
+    )
+
+    public static let cohereTranscribe2Nano = FluidAudioASRModelDescriptor(
+        id: .cohereTranscribe2Nano,
+        displayName: "Cohere Transcribe 2 Nano (CoreML)",
+        subtitle: "Compact 450M ANE model (INT8/FP16), 14 languages, auto language detection.",
+        systemImageName: "waveform.badge.magnifyingglass",
+        approximateSizeBytes: 600_000_000,
+        capabilities: .fluidAudioCohereTranscribe2Default
+    )
+
+    public static let cohereTranscribe2 = FluidAudioASRModelDescriptor(
+        id: .cohereTranscribe2,
+        displayName: "Cohere Transcribe 2 (CoreML)",
+        subtitle: "Full 2B FP16 ANE model, 14 languages, auto language detection.",
+        systemImageName: "waveform.and.magnifyingglass",
+        approximateSizeBytes: 4_200_000_000,
+        capabilities: .fluidAudioCohereTranscribe2Default
+    )
+
     public static let senseVoice = FluidAudioASRModelDescriptor(
         id: .senseVoice,
         displayName: "SenseVoice Small (CoreML)",
@@ -370,7 +427,10 @@ public enum FluidAudioASRModelCatalog {
         parakeetTDTv3,
         parakeetTDTv2,
         parakeetEOU,
+        cohereTranscribe2Nano,
+        cohereTranscribe2,
         nemotronUnified,
+        nemotronTranscribeLite,
         senseVoice
     ]
 
@@ -382,8 +442,14 @@ public enum FluidAudioASRModelCatalog {
             return parakeetTDTv2
         case .parakeetEOU:
             return parakeetEOU
+        case .cohereTranscribe2Nano:
+            return cohereTranscribe2Nano
+        case .cohereTranscribe2:
+            return cohereTranscribe2
         case .nemotronUnified:
             return nemotronUnified
+        case .nemotronTranscribeLite:
+            return nemotronTranscribeLite
         case .senseVoice:
             return senseVoice
         }

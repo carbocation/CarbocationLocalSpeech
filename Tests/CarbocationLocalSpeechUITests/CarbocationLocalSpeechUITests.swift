@@ -21,7 +21,10 @@ final class CarbocationLocalSpeechUITests: XCTestCase {
     func testDefaultFluidAudioProviderLabels() {
         let parakeetV3 = FluidAudioASRModelCatalog.parakeetTDTv3.option(availability: .available)
         let parakeetEOU = FluidAudioASRModelCatalog.parakeetEOU.option(availability: .unavailable(.assetDownloadRequired))
+        let cohereNano = FluidAudioASRModelCatalog.cohereTranscribe2Nano.option(availability: .available)
+        let cohereFull = FluidAudioASRModelCatalog.cohereTranscribe2.option(availability: .available)
         let nemotron = FluidAudioASRModelCatalog.nemotronUnified.option(availability: .available)
+        let nemotronLite = FluidAudioASRModelCatalog.nemotronTranscribeLite.option(availability: .available)
         let senseVoice = FluidAudioASRModelCatalog.senseVoice.option(availability: .available)
 
         XCTAssertEqual(
@@ -33,8 +36,20 @@ final class CarbocationLocalSpeechUITests: XCTestCase {
             "Low Latency"
         )
         XCTAssertEqual(
+            SpeechModelPickerLabelPolicy.default.systemProviderLabel(for: cohereNano)?.title,
+            "450M Multilingual"
+        )
+        XCTAssertEqual(
+            SpeechModelPickerLabelPolicy.default.systemProviderLabel(for: cohereFull)?.title,
+            "2B Multilingual"
+        )
+        XCTAssertEqual(
             SpeechModelPickerLabelPolicy.default.systemProviderLabel(for: nemotron)?.title,
             "Unified ANE"
+        )
+        XCTAssertEqual(
+            SpeechModelPickerLabelPolicy.default.systemProviderLabel(for: nemotronLite)?.title,
+            "40ms CTC"
         )
         XCTAssertEqual(
             SpeechModelPickerLabelPolicy.default.systemProviderLabel(for: senseVoice)?.title,

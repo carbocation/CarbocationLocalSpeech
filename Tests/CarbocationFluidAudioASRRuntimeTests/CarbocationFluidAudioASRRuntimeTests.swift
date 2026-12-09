@@ -103,6 +103,9 @@ final class CarbocationFluidAudioASRRuntimeTests: XCTestCase {
         XCTAssertTrue(
             FluidAudioASREngine.unsupportedFeatures(for: wordsOnly, model: .nemotronUnified).isEmpty
         )
+        XCTAssertTrue(
+            FluidAudioASREngine.unsupportedFeatures(for: wordsOnly, model: .nemotronTranscribeLite).isEmpty
+        )
         XCTAssertEqual(
             FluidAudioASREngine.unsupportedFeatures(for: wordAndTranslate, model: .parakeetEOU),
             [.translation, .wordTimestamps]
@@ -110,6 +113,14 @@ final class CarbocationFluidAudioASRRuntimeTests: XCTestCase {
         XCTAssertEqual(
             FluidAudioASREngine.unsupportedFeatures(for: wordsOnly, model: .senseVoice),
             [.wordTimestamps]
+        )
+        XCTAssertEqual(
+            FluidAudioASREngine.unsupportedFeatures(for: wordsOnly, model: .cohereTranscribe2Nano),
+            [.wordTimestamps]
+        )
+        XCTAssertEqual(
+            FluidAudioASREngine.unsupportedFeatures(for: wordAndTranslate, model: .cohereTranscribe2),
+            [.translation, .wordTimestamps]
         )
     }
 
@@ -151,6 +162,79 @@ final class CarbocationFluidAudioASRRuntimeTests: XCTestCase {
             FluidAudioASREngine.availability(for: .parakeetEOU, configuration: config),
             .available
         )
+        #endif
+    }
+
+    func testAvailabilityDetectsCohereAndNemotronLiteCachedAssets() throws {
+        #if !arch(arm64)
+        XCTAssertEqual(
+            FluidAudioASREngine.availability(for: .cohereTranscribe2Nano),
+            .unavailable(.deviceNotEligible)
+        )
+        #else
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cls-fluidaudio-cohere-lite-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let config = FluidAudioASRConfiguration(modelsDirectory: tempRoot)
+        XCTAssertEqual(
+            FluidAudioASREngine.availability(for: .cohereTranscribe2Nano, configuration: config),
+            .unavailable(.assetDownloadRequired)
+        )
+        XCTAssertEqual(
+            FluidAudioASREngine.availability(for: .cohereTranscribe2, configuration: config),
+            .unavailable(.assetDownloadRequired)
+        )
+
+        func populate(directory: URL, files: Set<String>) throws {
+            for relative in files {
+                let url = directory.appendingPathComponent(relative)
+                if relative.hasSuffix(".mlmodelc") {
+                    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                    try Data("stub".utf8).write(to: url.appendingPathComponent("coremldata.bin"))
+                } else {
+                    try FileManager.default.createDirectory(
+                        at: url.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                    try Data("stub".utf8).write(to: url)
+                }
+            }
+        }
+
+        let cohereNanoDir = FluidAudioASREngine.resolvedCohereModelDirectory(
+            model: .transcribe2Nano,
+            configuration: config
+        )
+        try populate(directory: cohereNanoDir, files: ModelNames.CohereTranscribe.requiredModels)
+        XCTAssertEqual(
+            FluidAudioASREngine.availability(for: .cohereTranscribe2Nano, configuration: config),
+            .available
+        )
+
+        let cohereFullDir = FluidAudioASREngine.resolvedCohereModelDirectory(
+            model: .transcribe2,
+            configuration: config
+        )
+        try populate(directory: cohereFullDir, files: ModelNames.CohereTranscribe.requiredModels)
+        XCTAssertEqual(
+            FluidAudioASREngine.availability(for: .cohereTranscribe2, configuration: config),
+            .available
+        )
+
+        if #available(macOS 15.0, iOS 18.0, *) {
+            XCTAssertEqual(
+                FluidAudioASREngine.availability(for: .nemotronTranscribeLite, configuration: config),
+                .unavailable(.assetDownloadRequired)
+            )
+            let liteDir = FluidAudioASREngine.resolvedNemotronTranscribeLiteModelDirectory(configuration: config)
+            try populate(directory: liteDir, files: ModelNames.NemotronTranscribeLite.requiredModels)
+            XCTAssertEqual(
+                FluidAudioASREngine.availability(for: .nemotronTranscribeLite, configuration: config),
+                .available
+            )
+        }
         #endif
     }
 

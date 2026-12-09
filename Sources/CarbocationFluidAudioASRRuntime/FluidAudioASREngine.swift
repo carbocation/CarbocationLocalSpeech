@@ -52,6 +52,7 @@ public struct FluidAudioASRConfiguration: Sendable {
     public var eouDebounceMs: Int
     public var unifiedEncoderPrecision: UnifiedEncoderPrecision
     public var senseVoicePrecision: SenseVoiceEncoderPrecision
+    public var cohereTranscriptMode: CohereAsrConfig.TranscriptMode
     public var computeUnits: MLComputeUnits
     public var memoryPressurePolicy: FluidAudioASRMemoryPressurePolicy
 
@@ -62,6 +63,7 @@ public struct FluidAudioASRConfiguration: Sendable {
         eouDebounceMs: Int = 1280,
         unifiedEncoderPrecision: UnifiedEncoderPrecision = .int8,
         senseVoicePrecision: SenseVoiceEncoderPrecision = .int8,
+        cohereTranscriptMode: CohereAsrConfig.TranscriptMode = .verbatim,
         computeUnits: MLComputeUnits = .all,
         memoryPressurePolicy: FluidAudioASRMemoryPressurePolicy = .evictWhenIdle
     ) {
@@ -71,6 +73,7 @@ public struct FluidAudioASRConfiguration: Sendable {
         self.eouDebounceMs = max(0, eouDebounceMs)
         self.unifiedEncoderPrecision = unifiedEncoderPrecision
         self.senseVoicePrecision = senseVoicePrecision
+        self.cohereTranscriptMode = cohereTranscriptMode
         self.computeUnits = computeUnits
         self.memoryPressurePolicy = memoryPressurePolicy
     }
@@ -228,6 +231,27 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
             return modelArtifactsComplete(at: modelDir, requiredFiles: requiredFiles)
                 ? .available
                 : .unavailable(.assetDownloadRequired)
+        case .nemotronTranscribeLite:
+            guard #available(macOS 15.0, iOS 18.0, *) else {
+                return .unavailable(.operatingSystemUnavailable)
+            }
+            let modelDir = resolvedNemotronTranscribeLiteModelDirectory(configuration: configuration)
+            return modelArtifactsComplete(
+                at: modelDir,
+                requiredFiles: ModelNames.NemotronTranscribeLite.requiredModels
+            ) ? .available : .unavailable(.assetDownloadRequired)
+        case .cohereTranscribe2Nano:
+            let modelDir = resolvedCohereModelDirectory(model: .transcribe2Nano, configuration: configuration)
+            return modelArtifactsComplete(
+                at: modelDir,
+                requiredFiles: ModelNames.CohereTranscribe.requiredModels
+            ) ? .available : .unavailable(.assetDownloadRequired)
+        case .cohereTranscribe2:
+            let modelDir = resolvedCohereModelDirectory(model: .transcribe2, configuration: configuration)
+            return modelArtifactsComplete(
+                at: modelDir,
+                requiredFiles: ModelNames.CohereTranscribe.requiredModels
+            ) ? .available : .unavailable(.assetDownloadRequired)
         case .senseVoice:
             let modelDir = resolvedSenseVoiceModelDirectory(configuration: configuration)
             return SenseVoiceModels.modelsExist(
@@ -809,6 +833,33 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
         resolvedSenseVoiceRootDirectory(configuration: configuration)
             .appendingPathComponent(Repo.senseVoiceSmall.folderName, isDirectory: true)
     }
+
+    internal nonisolated static func resolvedCohereRootDirectory(
+        configuration: FluidAudioASRConfiguration
+    ) -> URL {
+        configuration.modelsDirectory ?? resolvedFluidAudioDefaultModelsRoot()
+    }
+
+    internal nonisolated static func resolvedCohereModelDirectory(
+        model: CohereAsrConfig.Model,
+        configuration: FluidAudioASRConfiguration
+    ) -> URL {
+        resolvedCohereRootDirectory(configuration: configuration)
+            .appendingPathComponent(model.repo.folderName, isDirectory: true)
+    }
+
+    internal nonisolated static func resolvedNemotronTranscribeLiteRootDirectory(
+        configuration: FluidAudioASRConfiguration
+    ) -> URL {
+        configuration.modelsDirectory ?? resolvedFluidAudioDefaultModelsRoot()
+    }
+
+    internal nonisolated static func resolvedNemotronTranscribeLiteModelDirectory(
+        configuration: FluidAudioASRConfiguration
+    ) -> URL {
+        resolvedNemotronTranscribeLiteRootDirectory(configuration: configuration)
+            .appendingPathComponent(Repo.nemotron35TranscribeLite.folderName, isDirectory: true)
+    }
 }
 
 // MARK: - Live FluidAudio Backends
@@ -852,6 +903,28 @@ private struct LiveFluidAudioASRBackendFactory: FluidAudioASRBackendFactory {
             )
         case .nemotronUnified:
             return try await NemotronUnifiedBackend.load(
+                configuration: configuration,
+                installIfNeeded: installIfNeeded,
+                onProgress: onProgress
+            )
+        case .nemotronTranscribeLite:
+            return try await NemotronTranscribeLiteBackend.load(
+                configuration: configuration,
+                installIfNeeded: installIfNeeded,
+                onProgress: onProgress
+            )
+        case .cohereTranscribe2Nano:
+            return try await CohereTranscribeBackend.load(
+                modelID: .cohereTranscribe2Nano,
+                cohereModel: .transcribe2Nano,
+                configuration: configuration,
+                installIfNeeded: installIfNeeded,
+                onProgress: onProgress
+            )
+        case .cohereTranscribe2:
+            return try await CohereTranscribeBackend.load(
+                modelID: .cohereTranscribe2,
+                cohereModel: .transcribe2,
                 configuration: configuration,
                 installIfNeeded: installIfNeeded,
                 onProgress: onProgress
@@ -1604,6 +1677,315 @@ private actor SenseVoiceBackend: FluidAudioASRLoadedBackend {
                 duration: prepared.duration,
                 backend: backend
             )
+        )
+    }
+
+    func makeNativeStreamingSession(
+        options _: StreamingTranscriptionOptions
+    ) async throws -> (any FluidAudioNativeStreamingSession)? {
+        nil
+    }
+
+    func unload() async {
+        manager = nil
+    }
+}
+
+@available(macOS 14.0, iOS 17.0, *)
+private actor CohereTranscribeBackend: FluidAudioASRLoadedBackend {
+    nonisolated let modelID: FluidAudioASRModelID
+    private let cohereModel: CohereAsrConfig.Model
+    private let transcriptMode: CohereAsrConfig.TranscriptMode
+    private var pipeline: CoherePipeline?
+    private var loadedModels: CoherePipeline.LoadedModels?
+    private let resampler = AudioResampler16kMono(targetSampleRate: 16_000)
+
+    private init(
+        modelID: FluidAudioASRModelID,
+        cohereModel: CohereAsrConfig.Model,
+        transcriptMode: CohereAsrConfig.TranscriptMode,
+        pipeline: CoherePipeline,
+        loadedModels: CoherePipeline.LoadedModels
+    ) {
+        self.modelID = modelID
+        self.cohereModel = cohereModel
+        self.transcriptMode = transcriptMode
+        self.pipeline = pipeline
+        self.loadedModels = loadedModels
+    }
+
+    static func load(
+        modelID: FluidAudioASRModelID,
+        cohereModel: CohereAsrConfig.Model,
+        configuration: FluidAudioASRConfiguration,
+        installIfNeeded: Bool,
+        onProgress: @escaping @Sendable (FluidAudioASRInstallProgress) -> Void
+    ) async throws -> CohereTranscribeBackend {
+        let modelsRoot = FluidAudioASREngine.resolvedCohereRootDirectory(configuration: configuration)
+        let modelDir = FluidAudioASREngine.resolvedCohereModelDirectory(
+            model: cohereModel,
+            configuration: configuration
+        )
+        let exists = FluidAudioASREngine.modelArtifactsComplete(
+            at: modelDir,
+            requiredFiles: ModelNames.CohereTranscribe.requiredModels
+        )
+        if !exists && !installIfNeeded {
+            throw FluidAudioASREngineError.modelAssetsMissing(
+                "Cohere Transcribe \(cohereModel.rawValue) assets are not downloaded at \(modelDir.path)."
+            )
+        }
+
+        if !exists {
+            try FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
+            try await ModelHub.download(
+                cohereModel.repo,
+                to: modelsRoot,
+                progressHandler: { progress in
+                    onProgress(FluidAudioASRInstallDiagnostics.mapProgress(progress))
+                }
+            )
+        }
+
+        // Leave computeUnits nil so FluidAudio uses its memory-safe ANE defaults
+        // (.cpuAndNeuralEngine) rather than placing the large Conformer encoder on GPU.
+        let loadedModels = try await CoherePipeline.loadModels(
+            encoderDir: modelDir,
+            decoderDir: modelDir,
+            vocabDir: modelDir,
+            model: cohereModel,
+            decoderVariant: .v3,
+            computeUnits: nil
+        )
+        return CohereTranscribeBackend(
+            modelID: modelID,
+            cohereModel: cohereModel,
+            transcriptMode: configuration.cohereTranscriptMode,
+            pipeline: CoherePipeline(),
+            loadedModels: loadedModels
+        )
+    }
+
+    func transcribe(
+        file url: URL,
+        options: TranscriptionOptions,
+        backend: SpeechBackendDescriptor
+    ) async throws -> FluidAudioASRTranscriptionOutput {
+        let prepared = try await resampler.prepareFile(at: url)
+        return try await transcribe(
+            audio: prepared,
+            options: options,
+            backend: backend,
+            includeAlignmentWords: false
+        )
+    }
+
+    func transcribe(
+        audio: PreparedAudio,
+        options: TranscriptionOptions,
+        backend: SpeechBackendDescriptor,
+        includeAlignmentWords _: Bool
+    ) async throws -> FluidAudioASRTranscriptionOutput {
+        guard let pipeline, let loadedModels else {
+            throw FluidAudioASREngineError.noModelLoaded
+        }
+
+        let prepared = try FluidAudioASREngine.resampleTo16kMono(audio, using: resampler)
+        let normalizedCode = FluidAudioASREngine.normalizedLanguageCode(options.language)
+        let cohereLanguage = normalizedCode.flatMap { CohereAsrConfig.Language(rawValue: $0) }
+        let speechLanguage = (cohereLanguage?.rawValue ?? normalizedCode).map { SpeechLanguage(code: $0) }
+
+        guard !prepared.samples.isEmpty else {
+            return FluidAudioASRTranscriptionOutput(
+                transcript: Transcript(
+                    segments: [],
+                    language: speechLanguage,
+                    duration: prepared.duration,
+                    backend: backend
+                )
+            )
+        }
+
+        let result = try await pipeline.transcribeLong(
+            audio: prepared.samples,
+            models: loadedModels,
+            language: cohereLanguage,
+            transcriptMode: transcriptMode,
+            chunking: .automatic,
+            skipSilentWindows: true
+        )
+
+        let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let segments: [TranscriptSegment] = text.isEmpty
+            ? []
+            : [
+                TranscriptSegment(
+                    text: text,
+                    startTime: 0,
+                    endTime: max(0, prepared.duration)
+                )
+            ]
+
+        return FluidAudioASRTranscriptionOutput(
+            transcript: Transcript(
+                segments: segments,
+                language: speechLanguage,
+                duration: prepared.duration,
+                backend: backend
+            )
+        )
+    }
+
+    func makeNativeStreamingSession(
+        options _: StreamingTranscriptionOptions
+    ) async throws -> (any FluidAudioNativeStreamingSession)? {
+        nil
+    }
+
+    func unload() async {
+        pipeline = nil
+        loadedModels = nil
+    }
+}
+
+@available(macOS 14.0, iOS 17.0, *)
+private actor NemotronTranscribeLiteBackend: FluidAudioASRLoadedBackend {
+    nonisolated let modelID: FluidAudioASRModelID = .nemotronTranscribeLite
+    private var manager: NemotronTranscribeLiteManager?
+    private let resampler = AudioResampler16kMono(targetSampleRate: 16_000)
+
+    private init(manager: NemotronTranscribeLiteManager) {
+        self.manager = manager
+    }
+
+    static func load(
+        configuration: FluidAudioASRConfiguration,
+        installIfNeeded: Bool,
+        onProgress: @escaping @Sendable (FluidAudioASRInstallProgress) -> Void
+    ) async throws -> NemotronTranscribeLiteBackend {
+        guard #available(macOS 15.0, iOS 18.0, *) else {
+            throw FluidAudioASREngineError.unavailable(
+                .unavailable(.operatingSystemUnavailable),
+                detail: "Nemotron 3.5 Transcribe Lite requires macOS 15 / iOS 18 or newer."
+            )
+        }
+
+        let modelsRoot = FluidAudioASREngine.resolvedNemotronTranscribeLiteRootDirectory(configuration: configuration)
+        let modelDir = FluidAudioASREngine.resolvedNemotronTranscribeLiteModelDirectory(configuration: configuration)
+        let exists = FluidAudioASREngine.modelArtifactsComplete(
+            at: modelDir,
+            requiredFiles: ModelNames.NemotronTranscribeLite.requiredModels
+        )
+        if !exists && !installIfNeeded {
+            throw FluidAudioASREngineError.modelAssetsMissing(
+                "Nemotron 3.5 Transcribe Lite assets are not downloaded at \(modelDir.path)."
+            )
+        }
+
+        // NemotronTranscribeLiteModels recommends .cpuAndGPU on Apple silicon (~2.5x faster than ANE).
+        let computeUnits: MLComputeUnits = configuration.computeUnits == .all
+            ? .cpuAndGPU
+            : configuration.computeUnits
+
+        let models: NemotronTranscribeLiteModels
+        if exists {
+            models = try NemotronTranscribeLiteModels.load(from: modelDir, computeUnits: computeUnits)
+        } else if configuration.modelsDirectory != nil {
+            try FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
+            try await ModelHub.download(
+                .nemotron35TranscribeLite,
+                to: modelsRoot,
+                progressHandler: { progress in
+                    onProgress(FluidAudioASRInstallDiagnostics.mapProgress(progress))
+                }
+            )
+            models = try NemotronTranscribeLiteModels.load(from: modelDir, computeUnits: computeUnits)
+        } else {
+            models = try await NemotronTranscribeLiteModels.downloadAndLoad(
+                computeUnits: computeUnits,
+                progressHandler: { progress in
+                    onProgress(FluidAudioASRInstallDiagnostics.mapProgress(progress))
+                }
+            )
+        }
+
+        return NemotronTranscribeLiteBackend(manager: NemotronTranscribeLiteManager(models: models))
+    }
+
+    func transcribe(
+        file url: URL,
+        options: TranscriptionOptions,
+        backend: SpeechBackendDescriptor
+    ) async throws -> FluidAudioASRTranscriptionOutput {
+        let prepared = try await resampler.prepareFile(at: url)
+        return try await transcribe(
+            audio: prepared,
+            options: options,
+            backend: backend,
+            includeAlignmentWords: false
+        )
+    }
+
+    func transcribe(
+        audio: PreparedAudio,
+        options: TranscriptionOptions,
+        backend: SpeechBackendDescriptor,
+        includeAlignmentWords: Bool
+    ) async throws -> FluidAudioASRTranscriptionOutput {
+        guard let manager else {
+            throw FluidAudioASREngineError.noModelLoaded
+        }
+
+        let prepared = try FluidAudioASREngine.resampleTo16kMono(audio, using: resampler)
+        let speechLanguage = FluidAudioASREngine.normalizedLanguageCode(options.language).map { SpeechLanguage(code: $0) }
+        guard !prepared.samples.isEmpty else {
+            return FluidAudioASRTranscriptionOutput(
+                transcript: Transcript(
+                    segments: [],
+                    language: speechLanguage,
+                    duration: prepared.duration,
+                    backend: backend
+                )
+            )
+        }
+
+        let result = try await manager.transcribe(audio: prepared.samples)
+        let clampedDuration = max(0, prepared.duration)
+        let words: [TranscriptWord] = result.words.enumerated().compactMap { index, word in
+            let text = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let start = min(clampedDuration, max(0, word.start))
+            let nextStart = index + 1 < result.words.count ? result.words[index + 1].start : clampedDuration
+            let end = min(clampedDuration, max(start, nextStart))
+            return TranscriptWord(text: text, startTime: start, endTime: end)
+        }
+
+        let segments = FluidAudioTokenWordGrouping.segments(
+            from: words,
+            fallbackText: result.text,
+            duration: clampedDuration,
+            fallbackConfidence: nil,
+            includeWords: options.timestampMode == .words
+        )
+        let alignmentWords: [SpeechChunkStreamingPipeline.StreamingAlignmentWord] = includeAlignmentWords
+            ? words.map { word in
+                SpeechChunkStreamingPipeline.StreamingAlignmentWord(
+                    text: word.text,
+                    startTime: word.startTime,
+                    endTime: word.endTime,
+                    confidence: word.confidence
+                )
+            }
+            : []
+
+        return FluidAudioASRTranscriptionOutput(
+            transcript: Transcript(
+                segments: segments,
+                language: speechLanguage,
+                duration: prepared.duration,
+                backend: backend
+            ),
+            alignmentWords: alignmentWords
         )
     }
 

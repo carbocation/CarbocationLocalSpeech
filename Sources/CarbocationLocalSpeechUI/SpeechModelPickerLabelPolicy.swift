@@ -28,7 +28,10 @@ public struct SpeechModelPickerLabelPolicy: Equatable, Sendable {
     public static let builtInLabel = SpeechModelPickerStatusLabel("Built In", tone: .secondary)
     public static let fastANELabel = SpeechModelPickerStatusLabel("Fast ANE", tone: .accent)
     public static let lowLatencyLabel = SpeechModelPickerStatusLabel("Low Latency", tone: .accent)
+    public static let cohereNanoLabel = SpeechModelPickerStatusLabel("450M Multilingual", tone: .accent)
+    public static let cohereFullLabel = SpeechModelPickerStatusLabel("2B Multilingual", tone: .secondary)
     public static let unifiedANELabel = SpeechModelPickerStatusLabel("Unified ANE", tone: .accent)
+    public static let ctcTimestampsLabel = SpeechModelPickerStatusLabel("40ms CTC", tone: .accent)
     public static let cjkMultilingualLabel = SpeechModelPickerStatusLabel("CJK + Multilingual", tone: .secondary)
     public static let recommendedLabel = SpeechModelPickerStatusLabel("Recommended", tone: .accent)
     public static let bestLiveEnglishLabel = SpeechModelPickerStatusLabel("Best Live English", tone: .accent)
@@ -40,7 +43,10 @@ public struct SpeechModelPickerLabelPolicy: Equatable, Sendable {
         .system(.appleSpeech): builtInLabel,
         .fluidAudio(.parakeetTDTv3): fastANELabel,
         .fluidAudio(.parakeetEOU): lowLatencyLabel,
+        .fluidAudio(.cohereTranscribe2Nano): cohereNanoLabel,
+        .fluidAudio(.cohereTranscribe2): cohereFullLabel,
         .fluidAudio(.nemotronUnified): unifiedANELabel,
+        .fluidAudio(.nemotronTranscribeLite): ctcTimestampsLabel,
         .fluidAudio(.senseVoice): cjkMultilingualLabel
     ]
 
