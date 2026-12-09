@@ -284,6 +284,8 @@ private struct CLSSmokeRootView: View {
     @State private var statusTone = CLSSmokeStatusTone.secondary
     @State private var isStarting = false
     @State private var isListening = false
+    @State private var activeListeningInput: CLSSmokeLiveInput?
+    @State private var audioInputMonitor = AudioInputSilenceMonitor()
     @State private var captureSession: (any AudioCapturing)?
     @State private var transcriptionTask: Task<Void, Never>?
     @State private var activeSessionID: UUID?
@@ -628,11 +630,23 @@ private struct CLSSmokeRootView: View {
 #endif
     }
 
+    private var liveTranscriptEmptyStateMessage: String {
+        let input = activeListeningInput ?? selectedLiveInput
+        if isListening {
+            return input.emptyTranscriptPlaceholder
+        }
+        if isStarting {
+            return "Starting \(input.displayName)..."
+        }
+        return "Waiting for speech..."
+    }
+
     private var liveTranscriptDebugPane: some View {
         LiveTranscriptDebugView(
             eventDescriptions: visibleEventDescriptions,
             snapshot: visibleTranscriptSnapshot,
             totalEventDescriptionCount: visibleEventDescriptionTotalCount,
+            emptyStateMessage: liveTranscriptEmptyStateMessage,
             copyAllEventDescriptions: {
                 copyEventDescriptions(liveDiagnostics.eventDescriptions)
             },
@@ -704,6 +718,18 @@ private struct CLSSmokeRootView: View {
                 Spacer()
             }
 
+            let meterInput = activeListeningInput ?? selectedLiveInput
+            AudioInputLevelMeterView(
+                sourceLabel: meterInput.displayName,
+                systemImageName: meterInput.systemImageName,
+                monitor: audioInputMonitor,
+                isActive: isListening || isStarting
+            )
+
+            if isListening && audioInputMonitor.isSustainedSilence {
+                silenceWarningBanner(for: meterInput)
+            }
+
             liveInputSettings
 
             liveRecordingStatus
@@ -716,6 +742,33 @@ private struct CLSSmokeRootView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private func silenceWarningBanner(for input: CLSSmokeLiveInput) -> some View {
+        let silentSeconds = max(1, Int(audioInputMonitor.continuousSilenceDuration.rounded(.down)))
+        switch input {
+        case .systemAudio:
+            AudioInputSilenceWarningBanner(
+                title: "System Audio is silent",
+                message: "No desktop playback audio detected for \(silentSeconds)s. Speaking into your microphone?",
+                actionTitle: "Switch to Microphone",
+                actionSystemImageName: CLSSmokeLiveInput.microphone.systemImageName,
+                action: {
+                    switchLiveInputAndRestart(to: .microphone)
+                }
+            )
+        case .microphone:
+            AudioInputSilenceWarningBanner(
+                title: "Microphone is silent",
+                message: "No microphone audio detected for \(silentSeconds)s. Check your mute switch or input device.",
+                actionTitle: systemAudioInputIsAvailable ? "Switch to System Audio" : nil,
+                actionSystemImageName: systemAudioInputIsAvailable ? CLSSmokeLiveInput.systemAudio.systemImageName : nil,
+                action: systemAudioInputIsAvailable ? {
+                    switchLiveInputAndRestart(to: .systemAudio)
+                } : nil
+            )
+        }
     }
 
     private var liveInputSettings: some View {
@@ -1205,7 +1258,19 @@ private struct CLSSmokeRootView: View {
         }
     }
 
-    private func startListening(with selection: SpeechPipelineSelection) {
+    private func switchLiveInputAndRestart(to targetInput: CLSSmokeLiveInput) {
+        liveInputStorageValue = targetInput.rawValue
+        guard let selectedPipelineSelection else {
+            stopListening()
+            return
+        }
+        startListening(with: selectedPipelineSelection, liveInputOverride: targetInput)
+    }
+
+    private func startListening(
+        with selection: SpeechPipelineSelection,
+        liveInputOverride: CLSSmokeLiveInput? = nil
+    ) {
         let storedSelectionValue = selection.storageValue
         selectionStorageValue = storedSelectionValue
         let sessionSelectionValue = selection
@@ -1214,7 +1279,7 @@ private struct CLSSmokeRootView: View {
         let vadMode = selectedVADMode
         let vadSensitivity = selectedVADSensitivity
         let vadAvailability = vadAvailability(for: selection.transcription)
-        let liveInput = selectedLiveInput
+        let liveInput = liveInputOverride ?? selectedLiveInput
         guard liveInput != .systemAudio || systemAudioInputIsAvailable else {
             statusTone = .error
             statusMessage = "System audio input requires macOS 15 or newer."
@@ -1231,8 +1296,10 @@ private struct CLSSmokeRootView: View {
 
         let sessionID = UUID()
         activeSessionID = sessionID
+        activeListeningInput = liveInput
         activeRecordingURL = nil
         loadedInfo = nil
+        audioInputMonitor.reset()
         resetTranscriptDiagnostics()
         isStarting = true
         isListening = false
@@ -1264,7 +1331,9 @@ private struct CLSSmokeRootView: View {
         task?.cancel()
         isStarting = false
         isListening = false
+        activeListeningInput = nil
         activeRecordingURL = nil
+        audioInputMonitor.reset()
 
         if unloadProvider {
             loadedInfo = nil
@@ -2176,6 +2245,10 @@ private struct CLSSmokeRootView: View {
     }
 
     private func appendEvent(_ event: TranscriptEvent) {
+        if case .audioLevel(let level) = event {
+            audioInputMonitor.record(level)
+        }
+
         let didLogEvent = shouldLogEvent(event)
         let hadVisibleTranscriptText = visibleTranscriptSnapshot.hasTranscriptText
         var trimmedEventOverflow = 0
@@ -2592,6 +2665,8 @@ private struct CLSSmokeRootView: View {
         captureSession = nil
         transcriptionTask = nil
         activeSessionID = nil
+        activeListeningInput = nil
+        audioInputMonitor.reset()
         isStarting = false
         isListening = false
         statusMessage = message
@@ -2677,6 +2752,24 @@ private enum CLSSmokeLiveInput: String, CaseIterable, Identifiable {
             return "Microphone"
         case .systemAudio:
             return "System Audio"
+        }
+    }
+
+    var systemImageName: String {
+        switch self {
+        case .microphone:
+            return "mic.fill"
+        case .systemAudio:
+            return "speaker.wave.2.fill"
+        }
+    }
+
+    var emptyTranscriptPlaceholder: String {
+        switch self {
+        case .microphone:
+            return "Listening to Microphone..."
+        case .systemAudio:
+            return "Listening to System Audio (desktop playback)..."
         }
     }
 

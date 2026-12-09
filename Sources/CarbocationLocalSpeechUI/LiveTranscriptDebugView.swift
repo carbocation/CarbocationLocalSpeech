@@ -15,10 +15,15 @@ public struct LiveTranscriptDebugView: View {
     private var copyTranscriptAction: (() -> Void)?
     private var transcriptEvents: [TranscriptEvent]
     private var snapshot: LiveTranscriptDebugSnapshot?
+    private var emptyStateMessage: String
     private let liveEventLineLimit = 50
     private let transcriptPanelHeightRatio: CGFloat = 0.67
 
-    public init(events: [TranscriptEvent], transcriptEvents: [TranscriptEvent]? = nil) {
+    public init(
+        events: [TranscriptEvent],
+        transcriptEvents: [TranscriptEvent]? = nil,
+        emptyStateMessage: String = "Waiting for speech..."
+    ) {
         self.events = events
         self.eventDescriptions = nil
         self.totalEventDescriptionCount = nil
@@ -26,12 +31,14 @@ public struct LiveTranscriptDebugView: View {
         self.copyTranscriptAction = nil
         self.transcriptEvents = transcriptEvents ?? events
         self.snapshot = nil
+        self.emptyStateMessage = emptyStateMessage
     }
 
     public init(
         eventDescriptions: [String],
         snapshot: LiveTranscriptDebugSnapshot,
         totalEventDescriptionCount: Int? = nil,
+        emptyStateMessage: String = "Waiting for speech...",
         copyAllEventDescriptions: (() -> Void)? = nil,
         copyTranscript: (() -> Void)? = nil
     ) {
@@ -42,6 +49,7 @@ public struct LiveTranscriptDebugView: View {
         self.copyTranscriptAction = copyTranscript
         self.transcriptEvents = []
         self.snapshot = snapshot
+        self.emptyStateMessage = emptyStateMessage
     }
 
     public var body: some View {
@@ -141,7 +149,7 @@ public struct LiveTranscriptDebugView: View {
         let volatileText = snapshot.volatileDisplayText
 
         if stableText.isEmpty && volatileText.isEmpty {
-            Text("Waiting for speech...")
+            Text(emptyStateMessage)
                 .foregroundStyle(.secondary)
         } else {
             VStack(alignment: .leading, spacing: 6) {

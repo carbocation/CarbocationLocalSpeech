@@ -571,4 +571,34 @@ final class CarbocationLocalSpeechUITests: XCTestCase {
         XCTAssertEqual(incremental.stableDisplayText, "[Speaker 0] hello [?] gap [Speaker 0] again")
         XCTAssertEqual(rebuilt.stableDisplayText, incremental.stableDisplayText)
     }
+
+    func testAudioInputMeterAndSilenceBannerInstantiateCleanly() {
+        var monitor = AudioInputSilenceMonitor(silenceDurationThreshold: 3.0)
+        monitor.record(AudioLevel(rms: 0, peak: 0, time: 0.0))
+        monitor.record(AudioLevel(rms: 0, peak: 0, time: 3.5))
+
+        let meter = AudioInputLevelMeterView(
+            sourceLabel: "System Audio",
+            systemImageName: "speaker.wave.2.fill",
+            monitor: monitor,
+            isActive: true
+        )
+        let banner = AudioInputSilenceWarningBanner(
+            title: "System Audio is silent",
+            message: "No desktop playback audio detected.",
+            actionTitle: "Switch to Microphone",
+            actionSystemImageName: "mic.fill",
+            action: {}
+        )
+        let debugView = LiveTranscriptDebugView(
+            eventDescriptions: [],
+            snapshot: LiveTranscriptDebugSnapshot(),
+            emptyStateMessage: "Listening to System Audio (desktop playback)..."
+        )
+
+        XCTAssertEqual(meter.sourceLabel, "System Audio")
+        XCTAssertTrue(meter.monitor.isSustainedSilence)
+        XCTAssertEqual(banner.actionTitle, "Switch to Microphone")
+        _ = debugView
+    }
 }
