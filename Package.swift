@@ -5,8 +5,8 @@ import PackageDescription
 
 let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
 let whisperCombinedLibrary = "\(packageRoot)/Vendor/whisper-artifacts/current/lib/libwhisper-combined.a"
-let whisperBinaryArtifactURL = ""
-let whisperBinaryArtifactChecksum = ""
+let whisperBinaryArtifactURL = "https://github.com/carbocation/CarbocationLocalSpeech/releases/download/v0.5.0/whisper.xcframework.zip"
+let whisperBinaryArtifactChecksum = "6339ea0e8c63b93cbfa027ef72323aed2423f2433edcad80f6ea9e99912b0acc"
 let defaultWhisperBinaryArtifactPath = "Vendor/whisper-artifacts/release/whisper.xcframework"
 let configuredWhisperBinaryArtifactPath = ProcessInfo.processInfo.environment["CARBOCATION_LOCAL_SPEECH_BINARY_ARTIFACT_PATH"] ?? ""
 let localWhisperBinaryArtifactPath = FileManager.default.fileExists(atPath: "\(packageRoot)/\(defaultWhisperBinaryArtifactPath)")
