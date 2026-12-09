@@ -258,9 +258,6 @@ public actor AppleSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
         if options.task == .translate {
             unsupported.insert(.translation)
         }
-        if options.timestampMode == .words {
-            unsupported.insert(.wordTimestamps)
-        }
         return unsupported
     }
 
@@ -279,6 +276,143 @@ public actor AppleSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
         )
         try file.write(from: buffer)
         return url
+    }
+
+    nonisolated static func prepareAnalysisAudioFile(
+        from url: URL,
+        targetSampleRate: Double = 16_000
+    ) async throws -> (file: AVAudioFile, temporaryURL: URL?) {
+        if let directFile = try? AVAudioFile(forReading: url) {
+            let fileFormat = directFile.fileFormat
+            let asbd = fileFormat.streamDescription.pointee
+            let isLinearPCM16 = asbd.mFormatID == kAudioFormatLinearPCM
+                && asbd.mBitsPerChannel == 16
+                && (asbd.mFormatFlags & kAudioFormatFlagIsFloat) == 0
+            if isLinearPCM16,
+               fileFormat.channelCount == 1,
+               abs(fileFormat.sampleRate - targetSampleRate) <= 0.01 {
+                return (directFile, nil)
+            }
+        }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cls-apple-speech-\(UUID().uuidString).caf")
+        do {
+            try await streamTranscodeToPCM16MonoCAF(
+                from: url,
+                to: tempURL,
+                targetSampleRate: targetSampleRate
+            )
+            let file = try AVAudioFile(forReading: tempURL)
+            return (file, tempURL)
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            let prepared = try await AudioResampler16kMono(targetSampleRate: targetSampleRate).prepareFile(at: url)
+            let fallbackURL = try writeTemporaryAudioFile(prepared)
+            do {
+                let file = try AVAudioFile(forReading: fallbackURL)
+                return (file, fallbackURL)
+            } catch {
+                try? FileManager.default.removeItem(at: fallbackURL)
+                throw error
+            }
+        }
+    }
+
+    private nonisolated static func streamTranscodeToPCM16MonoCAF(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        targetSampleRate: Double
+    ) async throws {
+        let asset = AVURLAsset(url: sourceURL)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard let track = tracks.first else {
+            throw AppleSpeechEngineError.audioEncodingFailed
+        }
+
+        let reader = try AVAssetReader(asset: asset)
+        let outputSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: targetSampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else {
+            throw AppleSpeechEngineError.audioEncodingFailed
+        }
+        reader.add(output)
+        guard reader.startReading() else {
+            throw reader.error ?? AppleSpeechEngineError.audioEncodingFailed
+        }
+
+        guard let bufferFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: targetSampleRate,
+            channels: 1,
+            interleaved: false
+        ) else {
+            throw AppleSpeechEngineError.audioEncodingFailed
+        }
+
+        var fileSettings = bufferFormat.settings
+        fileSettings[AVLinearPCMIsNonInterleaved] = false
+        let destinationFile = try AVAudioFile(
+            forWriting: destinationURL,
+            settings: fileSettings,
+            commonFormat: bufferFormat.commonFormat,
+            interleaved: bufferFormat.isInterleaved
+        )
+
+        var wroteFrames = false
+        while let sampleBuffer = output.copyNextSampleBuffer() {
+            guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
+            let byteCount = CMBlockBufferGetDataLength(blockBuffer)
+            let frameCount = byteCount / MemoryLayout<Int16>.size
+            guard frameCount > 0 else { continue }
+
+            guard let pcmBuffer = AVAudioPCMBuffer(
+                pcmFormat: bufferFormat,
+                frameCapacity: AVAudioFrameCount(frameCount)
+            ),
+                  let channel = pcmBuffer.int16ChannelData?[0]
+            else {
+                throw AppleSpeechEngineError.audioEncodingFailed
+            }
+            pcmBuffer.frameLength = AVAudioFrameCount(frameCount)
+            let status = CMBlockBufferCopyDataBytes(
+                blockBuffer,
+                atOffset: 0,
+                dataLength: frameCount * MemoryLayout<Int16>.size,
+                destination: channel
+            )
+            guard status == noErr else {
+                throw AppleSpeechEngineError.audioEncodingFailed
+            }
+            try destinationFile.write(from: pcmBuffer)
+            wroteFrames = true
+        }
+
+        if reader.status == .failed {
+            throw reader.error ?? AppleSpeechEngineError.audioEncodingFailed
+        }
+        guard wroteFrames else {
+            throw AppleSpeechEngineError.audioEncodingFailed
+        }
+    }
+
+    private nonisolated static func buffer(
+        from chunk: AudioChunk,
+        using resampler: StreamingAudioResampler,
+        outputFormat: AVAudioFormat
+    ) throws -> (buffer: AVAudioPCMBuffer, startTime: TimeInterval)? {
+        let prepared = try resampler.process(chunk)
+        guard !prepared.samples.isEmpty else { return nil }
+        return try (pcm16MonoBuffer(samples: prepared.samples, format: outputFormat), prepared.startTime)
     }
 
     private nonisolated static func buffer(
@@ -330,524 +464,8 @@ public actor AppleSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
         }
         return Int16(sample * Float(Int16.max))
     }
-}
 
-#if canImport(Speech) && CARBOCATION_HAS_MODERN_SPEECH
-extension AppleSpeechEngine {
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func modernAvailability(locale: Locale) async -> SpeechProviderAvailability {
-        guard modernSpeechTranscriberIsAvailable else {
-            return .unavailable(.deviceNotEligible)
-        }
-
-        switch SFSpeechRecognizer.authorizationStatus() {
-        case .denied, .restricted:
-            return .unavailable(.speechRecognitionDenied)
-        case .authorized, .notDetermined:
-            break
-        @unknown default:
-            break
-        }
-
-        guard let supportedLocale = await Speech.SpeechTranscriber.supportedLocale(equivalentTo: locale) else {
-            return .unavailable(.localeUnsupported)
-        }
-
-        return await availabilityForAssets(supporting: assetModules(for: supportedLocale))
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func installAssets(locale: Locale) async throws {
-        guard let supportedLocale = await Speech.SpeechTranscriber.supportedLocale(equivalentTo: locale) else {
-            throw AppleSpeechEngineError.unavailable(.unavailable(.localeUnsupported))
-        }
-        try await Speech.AssetInventory.reserve(locale: supportedLocale)
-        if let request = try await Speech.AssetInventory.assetInstallationRequest(supporting: assetModules(for: supportedLocale)) {
-            try await request.downloadAndInstall()
-        }
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func requestSpeechRecognitionAuthorizationIfNeeded() async throws {
-        let currentStatus = SFSpeechRecognizer.authorizationStatus()
-        if currentStatus == .notDetermined {
-            let requestedStatus = await withCheckedContinuation { continuation in
-                SFSpeechRecognizer.requestAuthorization { status in
-                    continuation.resume(returning: status)
-                }
-            }
-            try throwIfSpeechRecognitionUnauthorized(requestedStatus)
-        } else {
-            try throwIfSpeechRecognitionUnauthorized(currentStatus)
-        }
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func throwIfSpeechRecognitionUnauthorized(_ status: SFSpeechRecognizerAuthorizationStatus) throws {
-        switch status {
-        case .authorized, .notDetermined:
-            return
-        case .denied, .restricted:
-            throw AppleSpeechEngineError.unavailable(.unavailable(.speechRecognitionDenied))
-        @unknown default:
-            throw AppleSpeechEngineError.unavailable(.unavailable(.unknown))
-        }
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func assetModules(for supportedLocale: Locale) -> [any Speech.SpeechModule] {
-        [
-            Speech.SpeechTranscriber(locale: supportedLocale, preset: .transcription),
-            Speech.DictationTranscriber(locale: supportedLocale, preset: liveDictationPreset(strategy: .automatic))
-        ]
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func liveDictationPreset(
-        strategy: StreamingTranscriptionStrategy
-    ) -> Speech.DictationTranscriber.Preset {
-        var preset: Speech.DictationTranscriber.Preset
-        switch strategy {
-        case .accurate, .fileQuality:
-            preset = .progressiveLongDictation
-        case .automatic, .lowestLatency, .balanced:
-            preset = .progressiveShortDictation
-        }
-        preset.reportingOptions.insert(.volatileResults)
-        preset.reportingOptions.insert(.frequentFinalization)
-        preset.attributeOptions.insert(.audioTimeRange)
-        return preset
-    }
-
-    private nonisolated static func liveDictationPresetName(
-        strategy: StreamingTranscriptionStrategy
-    ) -> String {
-        switch strategy {
-        case .accurate, .fileQuality:
-            return "progressiveLongDictation"
-        case .automatic, .lowestLatency, .balanced:
-            return "progressiveShortDictation"
-        }
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func liveAnalyzerOptions() -> Speech.SpeechAnalyzer.Options {
-        Speech.SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .whileInUse)
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func speechDetectionOptions(for options: VoiceActivityDetectionOptions) -> Speech.SpeechDetector.DetectionOptions {
-        let sensitivity: Speech.SpeechDetector.SensitivityLevel
-        switch options.sensitivity {
-        case .low:
-            sensitivity = .low
-        case .medium:
-            sensitivity = .medium
-        case .high:
-            sensitivity = .high
-        }
-        return Speech.SpeechDetector.DetectionOptions(sensitivityLevel: sensitivity)
-    }
-
-    private nonisolated static func shouldUseModelVAD(options: TranscriptionOptions, isStreaming: Bool) -> Bool {
-        switch options.voiceActivityDetection.mode {
-        case .enabled:
-            return true
-        case .disabled:
-            return false
-        case .automatic:
-            return isStreaming && options.useCase == .dictation
-        }
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func availabilityForAssets(supporting modules: [any Speech.SpeechModule]) async -> SpeechProviderAvailability {
-        let status = await Speech.AssetInventory.status(forModules: modules)
-        switch status {
-        case .installed:
-            return .available
-        case .supported:
-            return .unavailable(.assetDownloadRequired)
-        case .downloading:
-            return .unavailable(.assetNotReady)
-        case .unsupported:
-            return .unavailable(.localeUnsupported)
-        @unknown default:
-            return .unavailable(.unknown)
-        }
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func ensureAssetsInstalled(supporting modules: [any Speech.SpeechModule]) async throws {
-        let availability = await availabilityForAssets(supporting: modules)
-        guard availability.isAvailable else {
-            throw AppleSpeechEngineError.unavailable(availability)
-        }
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func transcribeWithModernSpeech(
-        file url: URL,
-        locale: Locale,
-        options: TranscriptionOptions
-    ) async throws -> Transcript {
-        guard let supportedLocale = await Speech.SpeechTranscriber.supportedLocale(equivalentTo: locale) else {
-            throw AppleSpeechEngineError.unavailable(.unavailable(.localeUnsupported))
-        }
-
-        let preset: Speech.SpeechTranscriber.Preset = options.useCase == .dictation
-            ? .timeIndexedProgressiveTranscription
-            : .transcription
-        let transcriber = Speech.SpeechTranscriber(locale: supportedLocale, preset: preset)
-        var modules: [any Speech.SpeechModule] = [transcriber]
-        if shouldUseModelVAD(options: options, isStreaming: false) {
-            let speechDetector = Speech.SpeechDetector(
-                detectionOptions: speechDetectionOptions(for: options.voiceActivityDetection),
-                reportResults: false
-            )
-            modules = [speechDetector, transcriber]
-        }
-        try await ensureAssetsInstalled(supporting: modules)
-        let analyzer = Speech.SpeechAnalyzer(modules: modules)
-        let context = Speech.AnalysisContext()
-        if !options.contextualStrings.isEmpty {
-            context.contextualStrings[.general] = options.contextualStrings
-            try await analyzer.setContext(context)
-        }
-
-        let prepared = try await AudioResampler16kMono().prepareFile(at: url)
-        let analysisURL = try writeTemporaryAudioFile(prepared)
-        defer { try? FileManager.default.removeItem(at: analysisURL) }
-
-        let audioFile = try AVAudioFile(forReading: analysisURL)
-        let collector = Task<[TranscriptSegment], Error> {
-            var segments: [TranscriptSegment] = []
-            for try await result in transcriber.results {
-                guard result.isFinal else { continue }
-
-                let segment = segment(from: result)
-                if !segment.text.isEmpty {
-                    segments.append(segment)
-                }
-            }
-            return segments
-        }
-
-        try await analyzer.prepareToAnalyze(in: audioFile.processingFormat)
-        if let lastSampleTime = try await analyzer.analyzeSequence(from: audioFile) {
-            try await analyzer.finalizeAndFinish(through: lastSampleTime)
-        } else {
-            await analyzer.cancelAndFinishNow()
-        }
-        let segments = try await collector.value
-        let duration = audioFile.length > 0
-            ? Double(audioFile.length) / audioFile.processingFormat.sampleRate
-            : segments.last?.endTime
-        return Transcript(
-            segments: segments,
-            language: SpeechLanguage(code: supportedLocale.identifier),
-            duration: duration,
-            backend: SpeechBackendDescriptor(
-                kind: .appleSpeech,
-                displayName: displayName,
-                selection: .system(systemModelID)
-            )
-        )
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func streamWithModernSpeech(
-        audio: AsyncThrowingStream<AudioChunk, Error>,
-        locale: Locale,
-        backend: SpeechBackendDescriptor,
-        options: StreamingTranscriptionOptions
-    ) -> AsyncThrowingStream<TranscriptEvent, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    let unsupported = unsupportedFeatures(for: options.transcription)
-                    guard unsupported.isEmpty else {
-                        throw AppleSpeechEngineError.unsupportedFeatures(unsupported)
-                    }
-                    try await requestSpeechRecognitionAuthorizationIfNeeded()
-                    guard let supportedLocale = await Speech.DictationTranscriber.supportedLocale(equivalentTo: locale) else {
-                        throw AppleSpeechEngineError.unavailable(.unavailable(.localeUnsupported))
-                    }
-
-                    let transcriber = Speech.DictationTranscriber(locale: supportedLocale, preset: liveDictationPreset(strategy: options.strategy))
-                    var speechDetector: Speech.SpeechDetector?
-                    var reportedSpeechDetector: Speech.SpeechDetector?
-                    var modules: [any Speech.SpeechModule] = [transcriber]
-                    if shouldUseModelVAD(options: options.transcription, isStreaming: true) {
-                        let reportDetectorResults = options.transcription.voiceActivityDetection.mode == .enabled
-                        let candidate = Speech.SpeechDetector(
-                            detectionOptions: speechDetectionOptions(for: options.transcription.voiceActivityDetection),
-                            reportResults: reportDetectorResults
-                        )
-                        let candidateModules: [any Speech.SpeechModule] = [candidate, transcriber]
-                        switch options.transcription.voiceActivityDetection.mode {
-                        case .enabled:
-                            try await ensureAssetsInstalled(supporting: candidateModules)
-                            speechDetector = candidate
-                            reportedSpeechDetector = candidate
-                            modules = candidateModules
-                        case .automatic:
-                            let availability = await availabilityForAssets(supporting: candidateModules)
-                            if availability.isAvailable {
-                                speechDetector = candidate
-                                if reportDetectorResults {
-                                    reportedSpeechDetector = candidate
-                                }
-                                modules = candidateModules
-                            } else {
-                                continuation.yield(.diagnostic(TranscriptionDiagnostic(
-                                    source: "apple.vad",
-                                    message: "SpeechDetector unavailable; falling back to energy voice activity events"
-                                )))
-                            }
-                        case .disabled:
-                            break
-                        }
-                    }
-                    try await ensureAssetsInstalled(supporting: modules)
-                    guard let analysisFormat = await Speech.SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules) else {
-                        throw AppleSpeechEngineError.audioEncodingFailed
-                    }
-                    let analyzer = Speech.SpeechAnalyzer(modules: modules, options: liveAnalyzerOptions())
-                    let context = Speech.AnalysisContext()
-                    if !options.transcription.contextualStrings.isEmpty {
-                        context.contextualStrings[.general] = options.transcription.contextualStrings
-                        try await analyzer.setContext(context)
-                    }
-
-                    guard analysisFormat.commonFormat == .pcmFormatInt16,
-                          analysisFormat.channelCount == 1 else {
-                        throw AppleSpeechEngineError.audioEncodingFailed
-                    }
-
-                    var inputContinuation: AsyncThrowingStream<Speech.AnalyzerInput, Error>.Continuation?
-                    let inputStream = AsyncThrowingStream<Speech.AnalyzerInput, Error>(
-                        bufferingPolicy: .bufferingNewest(50)
-                    ) { continuation in
-                        inputContinuation = continuation
-                    }
-                    let coordinator = AppleLiveResultCoordinator(
-                        language: SpeechLanguage(code: supportedLocale.identifier),
-                        backend: backend
-                    )
-
-                    continuation.yield(.started(backend))
-                    continuation.yield(.diagnostic(TranscriptionDiagnostic(
-                        source: "apple.analyzer",
-                        message: "modules=\(speechDetector == nil ? "DictationTranscriber" : "SpeechDetector,DictationTranscriber") preset=\(liveDictationPresetName(strategy: options.strategy)) locale=\(supportedLocale.identifier) format=\(describe(format: analysisFormat)) timestamps=implicit"
-                    )))
-                    try await analyzer.prepareToAnalyze(in: analysisFormat)
-                    continuation.yield(.diagnostic(TranscriptionDiagnostic(
-                        source: "apple.analyzer",
-                        message: "prepared"
-                    )))
-
-                    let collector = Task<[TranscriptSegment], Error> {
-                        var resultCount = 0
-
-                        for try await result in transcriber.results {
-                            try Task.checkCancellation()
-                            resultCount += 1
-                            let segment = segment(from: result)
-                            if shouldLogLiveResult(number: resultCount, isFinal: result.isFinal) {
-                                continuation.yield(.diagnostic(TranscriptionDiagnostic(
-                                    source: "apple.results",
-                                    message: "result #\(resultCount) final=\(result.isFinal) range=\(describe(range: result.range)) textLength=\(segment.text.count) text=\(diagnosticPreview(segment.text))"
-                                )))
-                            }
-                            guard !segment.text.isEmpty else { continue }
-
-                            let update = await coordinator.recordResult(
-                                segment,
-                                isFinal: result.isFinal
-                            )
-                            for event in update.events {
-                                continuation.yield(event)
-                            }
-                        }
-
-                        return await coordinator.committedSegments()
-                    }
-
-                    let detectorCollector: Task<Void, Error>? = reportedSpeechDetector.map { detector in
-                        Task {
-                            for try await result in detector.results {
-                                try Task.checkCancellation()
-                                continuation.yield(.voiceActivity(VoiceActivityEvent(
-                                    state: result.speechDetected ? .speech : .silence,
-                                    startTime: result.range.start.seconds.finiteOrZero,
-                                    endTime: result.range.end.seconds.finiteOrZero
-                                )))
-                            }
-                        }
-                    }
-
-                    let analyzerTask = Task {
-                        if let lastSampleTime = try await analyzer.analyzeSequence(inputStream) {
-                            try await analyzer.finalizeAndFinish(through: lastSampleTime)
-                        } else {
-                            await analyzer.cancelAndFinishNow()
-                        }
-                    }
-                    let analyzerMonitor = Task {
-                        do {
-                            try await analyzerTask.value
-                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
-                                source: "apple.analyzer",
-                                message: "analyzeSequence finished"
-                            )))
-                        } catch is CancellationError {
-                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
-                                source: "apple.analyzer",
-                                message: "analyzeSequence cancelled"
-                            )))
-                        } catch {
-                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
-                                source: "apple.analyzer",
-                                message: "analyzeSequence failed: \(error.localizedDescription)"
-                            )))
-                            continuation.finish(throwing: error)
-                        }
-                    }
-                    let collectorMonitor = Task {
-                        do {
-                            let segments = try await collector.value
-                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
-                                source: "apple.results",
-                                message: "result stream finished segments=\(segments.count)"
-                            )))
-                        } catch is CancellationError {
-                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
-                                source: "apple.results",
-                                message: "result stream cancelled"
-                            )))
-                        } catch {
-                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
-                                source: "apple.results",
-                                message: "result stream failed: \(error.localizedDescription)"
-                            )))
-                            continuation.finish(throwing: error)
-                        }
-                    }
-                    defer {
-                        inputContinuation?.finish()
-                        analyzerTask.cancel()
-                        collector.cancel()
-                        detectorCollector?.cancel()
-                        analyzerMonitor.cancel()
-                        collectorMonitor.cancel()
-                    }
-
-                    var processedDuration: TimeInterval = 0
-                    var inputCount = 0
-                    var inputClock = AppleAnalyzerInputClock()
-                    let fallbackDetector = EnergyVoiceActivityDetector()
-                    let shouldReportFallbackVAD = reportedSpeechDetector == nil
-                        && options.transcription.voiceActivityDetection.mode != .disabled
-                    for try await chunk in audio {
-                        try Task.checkCancellation()
-
-                        continuation.yield(.audioLevel(AudioLevelMeter.measure(samples: chunk.samples, time: chunk.startTime)))
-                        if shouldReportFallbackVAD {
-                            continuation.yield(.voiceActivity(try fallbackDetector.analyze(chunk)))
-                        }
-                        let converted = try buffer(from: chunk, outputFormat: analysisFormat)
-                        let analyzerStartTime = inputClock.claimStartTime(
-                            sourceStartTime: converted.startTime,
-                            frameCount: Int(converted.buffer.frameLength),
-                            sampleRate: converted.buffer.format.sampleRate
-                        )
-                        let analyzerEndTime = analyzerStartTime + Double(converted.buffer.frameLength) / converted.buffer.format.sampleRate
-                        processedDuration = max(processedDuration, analyzerEndTime)
-                        continuation.yield(.progress(TranscriptionProgress(processedDuration: processedDuration)))
-                        inputCount += 1
-                        if inputCount <= 5 || inputCount.isMultiple(of: 20) {
-                            let adjusted = analyzerStartTime > converted.startTime + 0.000_001
-                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
-                                source: "apple.input",
-                                message: "chunk #\(inputCount) start=\(analyzerStartTime.formattedDebug)\(adjusted ? " sourceStart=\(converted.startTime.formattedDebug)" : "") frames=\(converted.buffer.frameLength) format=\(describe(format: converted.buffer.format))",
-                                time: analyzerStartTime
-                            )))
-                        }
-                        let input = Speech.AnalyzerInput(buffer: converted.buffer)
-                        if let inputContinuation {
-                            inputContinuation.yield(input)
-                        } else {
-                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
-                                source: "apple.input",
-                                message: "input continuation missing",
-                                time: analyzerStartTime
-                            )))
-                        }
-                    }
-
-                    inputContinuation?.finish()
-                    try await analyzerTask.value
-                    if let detectorCollector {
-                        try await detectorCollector.value
-                    }
-                    _ = try await collector.value
-                    let finalUpdate = await coordinator.finish()
-                    for event in finalUpdate.events {
-                        continuation.yield(event)
-                    }
-                    let committedSegments = await coordinator.committedSegments()
-                    continuation.yield(.completed(Transcript(
-                        segments: committedSegments,
-                        language: SpeechLanguage(code: supportedLocale.identifier),
-                        duration: processedDuration,
-                        backend: backend
-                    )))
-                    continuation.finish()
-                } catch is CancellationError {
-                    continuation.finish(throwing: CancellationError())
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-
-            continuation.onTermination = { _ in
-                task.cancel()
-            }
-        }
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func segment(
-        from result: Speech.SpeechTranscriber.Result
-    ) -> TranscriptSegment {
-        segment(text: result.text, range: result.range)
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func segment(
-        from result: Speech.DictationTranscriber.Result
-    ) -> TranscriptSegment {
-        segment(text: result.text, range: result.range)
-    }
-
-    @available(macOS 26.0, iOS 26.0, *)
-    private nonisolated static func segment(
-        text: AttributedString,
-        range: CMTimeRange
-    ) -> TranscriptSegment {
-        let start = range.start.seconds.finiteOrZero
-        let duration = range.duration.seconds.finiteOrZero
-        let text = String(text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-        return TranscriptSegment(
-            text: text,
-            startTime: start,
-            endTime: start + max(0, duration),
-            confidence: nil
-        )
-    }
-
-    fileprivate nonisolated static func uncommittedSegment(
+    internal nonisolated static func uncommittedSegment(
         from segment: TranscriptSegment,
         after committedSegments: [TranscriptSegment]
     ) -> TranscriptSegment? {
@@ -863,8 +481,20 @@ extension AppleSpeechEngine {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !finalText.isEmpty else { return nil }
 
-        let startTime: TimeInterval
+        let remainingWords: [TranscriptWord]
         if trimResult.removedTokenCount > 0 {
+            remainingWords = trimLeadingWords(
+                from: segment.words,
+                removingTokenCount: trimResult.removedTokenCount
+            )
+        } else {
+            remainingWords = segment.words
+        }
+
+        let startTime: TimeInterval
+        if let firstWordStart = remainingWords.first?.startTime, trimResult.removedTokenCount > 0 {
+            startTime = max(segment.startTime, firstWordStart)
+        } else if trimResult.removedTokenCount > 0 {
             startTime = max(segment.startTime, committedSegments.last?.endTime ?? segment.startTime)
         } else {
             startTime = segment.startTime
@@ -875,10 +505,65 @@ extension AppleSpeechEngine {
             text: finalText,
             startTime: startTime,
             endTime: max(startTime, segment.endTime),
-            words: [],
+            words: remainingWords,
             speaker: segment.speaker,
             confidence: segment.confidence
         )
+    }
+
+    private nonisolated static func trimLeadingWords(
+        from words: [TranscriptWord],
+        removingTokenCount: Int
+    ) -> [TranscriptWord] {
+        guard !words.isEmpty, removingTokenCount > 0 else {
+            return words
+        }
+
+        var droppedTokens = 0
+        var index = 0
+
+        while index < words.count && droppedTokens < removingTokenCount {
+            let word = words[index]
+            let wordTokens = tokens(in: word.text)
+            if wordTokens.isEmpty {
+                index += 1
+                continue
+            }
+
+            let nextDropped = droppedTokens + wordTokens.count
+            if nextDropped <= removingTokenCount {
+                droppedTokens = nextDropped
+                index += 1
+                continue
+            }
+
+            let tokensToDrop = removingTokenCount - droppedTokens
+            let cutIndex = wordTokens[tokensToDrop - 1].range.upperBound
+            let remainderText = trimLeadingSeparators(String(word.text[cutIndex...]))
+            var result: [TranscriptWord] = []
+            if !remainderText.isEmpty {
+                let fraction = Double(tokensToDrop) / Double(wordTokens.count)
+                let adjustedStart = word.startTime + max(0, word.endTime - word.startTime) * fraction
+                result.append(TranscriptWord(
+                    id: word.id,
+                    text: remainderText,
+                    startTime: adjustedStart,
+                    endTime: max(adjustedStart, word.endTime),
+                    confidence: word.confidence,
+                    speaker: word.speaker
+                ))
+            }
+            if index + 1 < words.count {
+                result.append(contentsOf: words[(index + 1)...])
+            }
+            return result
+        }
+
+        while index < words.count && tokens(in: words[index].text).isEmpty {
+            index += 1
+        }
+
+        return index < words.count ? Array(words[index...]) : []
     }
 
     private nonisolated static func trimPreviouslyCommittedText(
@@ -1035,6 +720,798 @@ extension AppleSpeechEngine {
             normalized: value.lowercased(),
             range: start..<end
         ))
+    }
+}
+
+struct AppleSpeechAttributedRun: Hashable, Sendable {
+    var text: String
+    var startTime: TimeInterval?
+    var endTime: TimeInterval?
+    var confidence: Double?
+
+    init(
+        text: String,
+        startTime: TimeInterval? = nil,
+        endTime: TimeInterval? = nil,
+        confidence: Double? = nil
+    ) {
+        self.text = text
+        self.startTime = startTime
+        self.endTime = endTime
+        self.confidence = confidence
+    }
+}
+
+enum AppleSpeechRunWordExtractor {
+    private struct DraftWord {
+        var text: String
+        var startTime: TimeInterval?
+        var endTime: TimeInterval?
+        var confidence: Double?
+    }
+
+    static func extractWords(
+        from runs: [AppleSpeechAttributedRun],
+        segmentStartTime: TimeInterval,
+        segmentEndTime: TimeInterval
+    ) -> [TranscriptWord] {
+        var drafts: [DraftWord] = []
+        var currentText = ""
+        var currentStartTime: TimeInterval?
+        var currentEndTime: TimeInterval?
+        var confidenceTotal = 0.0
+        var confidenceCount = 0
+        var pendingWordBoundary = false
+
+        func flushCurrent() {
+            let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+            defer {
+                currentText = ""
+                currentStartTime = nil
+                currentEndTime = nil
+                confidenceTotal = 0
+                confidenceCount = 0
+            }
+            guard !trimmed.isEmpty else { return }
+            let averageConfidence: Double? = confidenceCount > 0
+                ? confidenceTotal / Double(confidenceCount)
+                : nil
+            drafts.append(DraftWord(
+                text: trimmed,
+                startTime: currentStartTime,
+                endTime: currentEndTime,
+                confidence: averageConfidence
+            ))
+        }
+
+        func appendPiece(
+            _ piece: String,
+            startTime: TimeInterval?,
+            endTime: TimeInterval?,
+            confidence: Double?
+        ) {
+            if currentText.isEmpty {
+                currentStartTime = startTime
+                currentEndTime = endTime
+            } else {
+                if currentStartTime == nil {
+                    currentStartTime = startTime
+                }
+                if let endTime {
+                    currentEndTime = max(currentEndTime ?? endTime, endTime)
+                }
+            }
+            currentText += piece
+            if let confidence, confidence.isFinite {
+                confidenceTotal += confidence
+                confidenceCount += 1
+            }
+        }
+
+        for run in runs {
+            guard !run.text.isEmpty else { continue }
+            let leadingWhitespace = startsWithWhitespace(run.text)
+            let trailingWhitespace = endsWithWhitespace(run.text)
+            let parts = run.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            if parts.isEmpty {
+                flushCurrent()
+                pendingWordBoundary = true
+                continue
+            }
+
+            let validRange = normalizedRange(start: run.startTime, end: run.endTime)
+            if parts.count == 1 {
+                if leadingWhitespace || pendingWordBoundary {
+                    flushCurrent()
+                }
+                appendPiece(
+                    parts[0],
+                    startTime: validRange?.start,
+                    endTime: validRange?.end,
+                    confidence: run.confidence
+                )
+            } else {
+                let totalWeight = parts.reduce(0) { $0 + max(1, $1.count) }
+                var consumedWeight = 0
+                for (index, part) in parts.enumerated() {
+                    if index == 0 {
+                        if leadingWhitespace || pendingWordBoundary {
+                            flushCurrent()
+                        }
+                    } else {
+                        flushCurrent()
+                    }
+                    let weight = max(1, part.count)
+                    let subRange: (start: TimeInterval, end: TimeInterval)?
+                    if let validRange {
+                        let duration = max(0, validRange.end - validRange.start)
+                        let partStart = validRange.start + duration * (Double(consumedWeight) / Double(totalWeight))
+                        let partEnd = validRange.start + duration * (Double(consumedWeight + weight) / Double(totalWeight))
+                        subRange = (partStart, max(partStart, partEnd))
+                    } else {
+                        subRange = nil
+                    }
+                    consumedWeight += weight
+                    appendPiece(
+                        part,
+                        startTime: subRange?.start,
+                        endTime: subRange?.end,
+                        confidence: run.confidence
+                    )
+                }
+            }
+
+            pendingWordBoundary = trailingWhitespace
+        }
+
+        flushCurrent()
+
+        guard !drafts.isEmpty else { return [] }
+        guard drafts.contains(where: { $0.startTime != nil && $0.endTime != nil }) else {
+            return []
+        }
+
+        let safeSegmentStart = segmentStartTime.isFinite ? max(0, segmentStartTime) : 0
+        let safeSegmentEnd = segmentEndTime.isFinite ? max(safeSegmentStart, segmentEndTime) : safeSegmentStart
+
+        var words: [TranscriptWord] = []
+        words.reserveCapacity(drafts.count)
+
+        for index in drafts.indices {
+            let draft = drafts[index]
+            let startTime: TimeInterval
+            let endTime: TimeInterval
+            if let draftStart = draft.startTime, let draftEnd = draft.endTime {
+                startTime = draftStart
+                endTime = max(draftStart, draftEnd)
+            } else {
+                let previousEnd = words.last?.endTime
+                let nextStart = drafts[(index + 1)...].compactMap(\.startTime).first
+                startTime = previousEnd ?? nextStart ?? safeSegmentStart
+                let fallbackEnd = nextStart ?? safeSegmentEnd
+                endTime = max(startTime, fallbackEnd)
+            }
+
+            words.append(TranscriptWord(
+                text: draft.text,
+                startTime: startTime,
+                endTime: endTime,
+                confidence: draft.confidence
+            ))
+        }
+
+        return words
+    }
+
+    static func averageConfidence(from runs: [AppleSpeechAttributedRun]) -> Double? {
+        let confidences = runs.compactMap { run -> Double? in
+            guard let confidence = run.confidence, confidence.isFinite else { return nil }
+            guard !run.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return confidence
+        }
+        guard !confidences.isEmpty else { return nil }
+        return confidences.reduce(0, +) / Double(confidences.count)
+    }
+
+    private static func normalizedRange(
+        start: TimeInterval?,
+        end: TimeInterval?
+    ) -> (start: TimeInterval, end: TimeInterval)? {
+        guard let start, let end, start.isFinite, end.isFinite else {
+            return nil
+        }
+        let clampedStart = max(0, start)
+        return (clampedStart, max(clampedStart, end))
+    }
+
+    private static func startsWithWhitespace(_ text: String) -> Bool {
+        guard let first = text.unicodeScalars.first else { return false }
+        return CharacterSet.whitespacesAndNewlines.contains(first)
+    }
+
+    private static func endsWithWhitespace(_ text: String) -> Bool {
+        guard let last = text.unicodeScalars.last else { return false }
+        return CharacterSet.whitespacesAndNewlines.contains(last)
+    }
+}
+
+private struct TranscriptTextToken {
+    var normalized: String
+    var range: Range<String.Index>
+}
+
+#if canImport(Speech) && CARBOCATION_HAS_MODERN_SPEECH
+extension AppleSpeechEngine {
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func modernAvailability(locale: Locale) async -> SpeechProviderAvailability {
+        guard modernSpeechTranscriberIsAvailable else {
+            return .unavailable(.deviceNotEligible)
+        }
+
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .denied, .restricted:
+            return .unavailable(.speechRecognitionDenied)
+        case .authorized, .notDetermined:
+            break
+        @unknown default:
+            break
+        }
+
+        guard let supportedLocale = await Speech.SpeechTranscriber.supportedLocale(equivalentTo: locale) else {
+            return .unavailable(.localeUnsupported)
+        }
+
+        return await availabilityForAssets(supporting: assetModules(for: supportedLocale))
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func installAssets(locale: Locale) async throws {
+        guard let supportedLocale = await Speech.SpeechTranscriber.supportedLocale(equivalentTo: locale) else {
+            throw AppleSpeechEngineError.unavailable(.unavailable(.localeUnsupported))
+        }
+        try await Speech.AssetInventory.reserve(locale: supportedLocale)
+        if let request = try await Speech.AssetInventory.assetInstallationRequest(supporting: assetModules(for: supportedLocale)) {
+            try await request.downloadAndInstall()
+        }
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func requestSpeechRecognitionAuthorizationIfNeeded() async throws {
+        let currentStatus = SFSpeechRecognizer.authorizationStatus()
+        if currentStatus == .notDetermined {
+            let requestedStatus = await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { status in
+                    continuation.resume(returning: status)
+                }
+            }
+            try throwIfSpeechRecognitionUnauthorized(requestedStatus)
+        } else {
+            try throwIfSpeechRecognitionUnauthorized(currentStatus)
+        }
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func throwIfSpeechRecognitionUnauthorized(_ status: SFSpeechRecognizerAuthorizationStatus) throws {
+        switch status {
+        case .authorized, .notDetermined:
+            return
+        case .denied, .restricted:
+            throw AppleSpeechEngineError.unavailable(.unavailable(.speechRecognitionDenied))
+        @unknown default:
+            throw AppleSpeechEngineError.unavailable(.unavailable(.unknown))
+        }
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func assetModules(for supportedLocale: Locale) -> [any Speech.SpeechModule] {
+        [
+            Speech.SpeechTranscriber(locale: supportedLocale, preset: .transcription),
+            Speech.DictationTranscriber(locale: supportedLocale, preset: liveDictationPreset(strategy: .automatic))
+        ]
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func liveDictationPreset(
+        strategy: StreamingTranscriptionStrategy
+    ) -> Speech.DictationTranscriber.Preset {
+        var preset: Speech.DictationTranscriber.Preset
+        switch strategy {
+        case .accurate, .fileQuality:
+            preset = .progressiveLongDictation
+        case .automatic, .lowestLatency, .balanced:
+            preset = .progressiveShortDictation
+        }
+        preset.reportingOptions.insert(.volatileResults)
+        preset.reportingOptions.insert(.frequentFinalization)
+        preset.attributeOptions.insert(.audioTimeRange)
+        preset.attributeOptions.insert(.transcriptionConfidence)
+        return preset
+    }
+
+    private nonisolated static func liveDictationPresetName(
+        strategy: StreamingTranscriptionStrategy
+    ) -> String {
+        switch strategy {
+        case .accurate, .fileQuality:
+            return "progressiveLongDictation"
+        case .automatic, .lowestLatency, .balanced:
+            return "progressiveShortDictation"
+        }
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func liveAnalyzerOptions() -> Speech.SpeechAnalyzer.Options {
+        Speech.SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .whileInUse)
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func speechDetectionOptions(for options: VoiceActivityDetectionOptions) -> Speech.SpeechDetector.DetectionOptions {
+        let sensitivity: Speech.SpeechDetector.SensitivityLevel
+        switch options.sensitivity {
+        case .low:
+            sensitivity = .low
+        case .medium:
+            sensitivity = .medium
+        case .high:
+            sensitivity = .high
+        }
+        return Speech.SpeechDetector.DetectionOptions(sensitivityLevel: sensitivity)
+    }
+
+    private nonisolated static func shouldUseModelVAD(options: TranscriptionOptions, isStreaming: Bool) -> Bool {
+        switch options.voiceActivityDetection.mode {
+        case .enabled:
+            return true
+        case .disabled:
+            return false
+        case .automatic:
+            return isStreaming && options.useCase == .dictation
+        }
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func availabilityForAssets(supporting modules: [any Speech.SpeechModule]) async -> SpeechProviderAvailability {
+        let status = await Speech.AssetInventory.status(forModules: modules)
+        switch status {
+        case .installed:
+            return .available
+        case .supported:
+            return .unavailable(.assetDownloadRequired)
+        case .downloading:
+            return .unavailable(.assetNotReady)
+        case .unsupported:
+            return .unavailable(.localeUnsupported)
+        @unknown default:
+            return .unavailable(.unknown)
+        }
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func ensureAssetsInstalled(supporting modules: [any Speech.SpeechModule]) async throws {
+        let availability = await availabilityForAssets(supporting: modules)
+        guard availability.isAvailable else {
+            throw AppleSpeechEngineError.unavailable(availability)
+        }
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func transcribeWithModernSpeech(
+        file url: URL,
+        locale: Locale,
+        options: TranscriptionOptions
+    ) async throws -> Transcript {
+        guard let supportedLocale = await Speech.SpeechTranscriber.supportedLocale(equivalentTo: locale) else {
+            throw AppleSpeechEngineError.unavailable(.unavailable(.localeUnsupported))
+        }
+
+        var preset: Speech.SpeechTranscriber.Preset = options.useCase == .dictation
+            ? .timeIndexedProgressiveTranscription
+            : .transcription
+        let includeWords = options.timestampMode == .words
+        if includeWords {
+            preset.attributeOptions.insert(.audioTimeRange)
+            preset.attributeOptions.insert(.transcriptionConfidence)
+        }
+        let transcriber = Speech.SpeechTranscriber(locale: supportedLocale, preset: preset)
+        var modules: [any Speech.SpeechModule] = [transcriber]
+        if shouldUseModelVAD(options: options, isStreaming: false) {
+            let speechDetector = Speech.SpeechDetector(
+                detectionOptions: speechDetectionOptions(for: options.voiceActivityDetection),
+                reportResults: false
+            )
+            modules = [speechDetector, transcriber]
+        }
+        try await ensureAssetsInstalled(supporting: modules)
+        let analyzer = Speech.SpeechAnalyzer(modules: modules)
+        let context = Speech.AnalysisContext()
+        if !options.contextualStrings.isEmpty {
+            context.contextualStrings[.general] = options.contextualStrings
+            try await analyzer.setContext(context)
+        }
+
+        let analysisInput = try await prepareAnalysisAudioFile(from: url)
+        defer {
+            if let temporaryURL = analysisInput.temporaryURL {
+                try? FileManager.default.removeItem(at: temporaryURL)
+            }
+        }
+
+        let audioFile = analysisInput.file
+        let collector = Task<[TranscriptSegment], Error> {
+            var segments: [TranscriptSegment] = []
+            for try await result in transcriber.results {
+                guard result.isFinal else { continue }
+
+                let segment = segment(from: result, includeWords: includeWords)
+                if !segment.text.isEmpty {
+                    segments.append(segment)
+                }
+            }
+            return segments
+        }
+
+        try await analyzer.prepareToAnalyze(in: audioFile.processingFormat)
+        if let lastSampleTime = try await analyzer.analyzeSequence(from: audioFile) {
+            try await analyzer.finalizeAndFinish(through: lastSampleTime)
+        } else {
+            await analyzer.cancelAndFinishNow()
+        }
+        let segments = try await collector.value
+        let duration = audioFile.length > 0
+            ? Double(audioFile.length) / audioFile.processingFormat.sampleRate
+            : segments.last?.endTime
+        return Transcript(
+            segments: segments,
+            language: SpeechLanguage(code: supportedLocale.identifier),
+            duration: duration,
+            backend: SpeechBackendDescriptor(
+                kind: .appleSpeech,
+                displayName: displayName,
+                selection: .system(systemModelID)
+            )
+        )
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func streamWithModernSpeech(
+        audio: AsyncThrowingStream<AudioChunk, Error>,
+        locale: Locale,
+        backend: SpeechBackendDescriptor,
+        options: StreamingTranscriptionOptions
+    ) -> AsyncThrowingStream<TranscriptEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let unsupported = unsupportedFeatures(for: options.transcription)
+                    guard unsupported.isEmpty else {
+                        throw AppleSpeechEngineError.unsupportedFeatures(unsupported)
+                    }
+                    try await requestSpeechRecognitionAuthorizationIfNeeded()
+                    guard let supportedLocale = await Speech.DictationTranscriber.supportedLocale(equivalentTo: locale) else {
+                        throw AppleSpeechEngineError.unavailable(.unavailable(.localeUnsupported))
+                    }
+
+                    let transcriber = Speech.DictationTranscriber(locale: supportedLocale, preset: liveDictationPreset(strategy: options.strategy))
+                    var speechDetector: Speech.SpeechDetector?
+                    var reportedSpeechDetector: Speech.SpeechDetector?
+                    var modules: [any Speech.SpeechModule] = [transcriber]
+                    if shouldUseModelVAD(options: options.transcription, isStreaming: true) {
+                        let reportDetectorResults = options.transcription.voiceActivityDetection.mode == .enabled
+                        let candidate = Speech.SpeechDetector(
+                            detectionOptions: speechDetectionOptions(for: options.transcription.voiceActivityDetection),
+                            reportResults: reportDetectorResults
+                        )
+                        let candidateModules: [any Speech.SpeechModule] = [candidate, transcriber]
+                        switch options.transcription.voiceActivityDetection.mode {
+                        case .enabled:
+                            try await ensureAssetsInstalled(supporting: candidateModules)
+                            speechDetector = candidate
+                            reportedSpeechDetector = candidate
+                            modules = candidateModules
+                        case .automatic:
+                            let availability = await availabilityForAssets(supporting: candidateModules)
+                            if availability.isAvailable {
+                                speechDetector = candidate
+                                if reportDetectorResults {
+                                    reportedSpeechDetector = candidate
+                                }
+                                modules = candidateModules
+                            } else {
+                                continuation.yield(.diagnostic(TranscriptionDiagnostic(
+                                    source: "apple.vad",
+                                    message: "SpeechDetector unavailable; falling back to energy voice activity events"
+                                )))
+                            }
+                        case .disabled:
+                            break
+                        }
+                    }
+                    try await ensureAssetsInstalled(supporting: modules)
+                    guard let analysisFormat = await Speech.SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules) else {
+                        throw AppleSpeechEngineError.audioEncodingFailed
+                    }
+                    let analyzer = Speech.SpeechAnalyzer(modules: modules, options: liveAnalyzerOptions())
+                    let context = Speech.AnalysisContext()
+                    if !options.transcription.contextualStrings.isEmpty {
+                        context.contextualStrings[.general] = options.transcription.contextualStrings
+                        try await analyzer.setContext(context)
+                    }
+
+                    guard analysisFormat.commonFormat == .pcmFormatInt16,
+                          analysisFormat.channelCount == 1 else {
+                        throw AppleSpeechEngineError.audioEncodingFailed
+                    }
+
+                    var inputContinuation: AsyncThrowingStream<Speech.AnalyzerInput, Error>.Continuation?
+                    let inputStream = AsyncThrowingStream<Speech.AnalyzerInput, Error>(
+                        bufferingPolicy: .bufferingNewest(50)
+                    ) { continuation in
+                        inputContinuation = continuation
+                    }
+                    let coordinator = AppleLiveResultCoordinator(
+                        language: SpeechLanguage(code: supportedLocale.identifier),
+                        backend: backend
+                    )
+
+                    continuation.yield(.started(backend))
+                    continuation.yield(.diagnostic(TranscriptionDiagnostic(
+                        source: "apple.analyzer",
+                        message: "modules=\(speechDetector == nil ? "DictationTranscriber" : "SpeechDetector,DictationTranscriber") preset=\(liveDictationPresetName(strategy: options.strategy)) locale=\(supportedLocale.identifier) format=\(describe(format: analysisFormat)) timestamps=implicit"
+                    )))
+                    try await analyzer.prepareToAnalyze(in: analysisFormat)
+                    continuation.yield(.diagnostic(TranscriptionDiagnostic(
+                        source: "apple.analyzer",
+                        message: "prepared"
+                    )))
+
+                    let includeWords = options.transcription.timestampMode == .words
+                    let collector = Task<[TranscriptSegment], Error> {
+                        var resultCount = 0
+
+                        for try await result in transcriber.results {
+                            try Task.checkCancellation()
+                            resultCount += 1
+                            let segment = segment(from: result, includeWords: includeWords)
+                            if shouldLogLiveResult(number: resultCount, isFinal: result.isFinal) {
+                                continuation.yield(.diagnostic(TranscriptionDiagnostic(
+                                    source: "apple.results",
+                                    message: "result #\(resultCount) final=\(result.isFinal) range=\(describe(range: result.range)) words=\(segment.words.count) textLength=\(segment.text.count) text=\(diagnosticPreview(segment.text))"
+                                )))
+                            }
+                            guard !segment.text.isEmpty else { continue }
+
+                            let update = await coordinator.recordResult(
+                                segment,
+                                isFinal: result.isFinal
+                            )
+                            for event in update.events {
+                                continuation.yield(event)
+                            }
+                        }
+
+                        return await coordinator.committedSegments()
+                    }
+
+                    let detectorCollector: Task<Void, Error>? = reportedSpeechDetector.map { detector in
+                        Task {
+                            for try await result in detector.results {
+                                try Task.checkCancellation()
+                                continuation.yield(.voiceActivity(VoiceActivityEvent(
+                                    state: result.speechDetected ? .speech : .silence,
+                                    startTime: result.range.start.seconds.finiteOrZero,
+                                    endTime: result.range.end.seconds.finiteOrZero
+                                )))
+                            }
+                        }
+                    }
+
+                    let analyzerTask = Task {
+                        if let lastSampleTime = try await analyzer.analyzeSequence(inputStream) {
+                            try await analyzer.finalizeAndFinish(through: lastSampleTime)
+                        } else {
+                            await analyzer.cancelAndFinishNow()
+                        }
+                    }
+                    let analyzerMonitor = Task {
+                        do {
+                            try await analyzerTask.value
+                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
+                                source: "apple.analyzer",
+                                message: "analyzeSequence finished"
+                            )))
+                        } catch is CancellationError {
+                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
+                                source: "apple.analyzer",
+                                message: "analyzeSequence cancelled"
+                            )))
+                        } catch {
+                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
+                                source: "apple.analyzer",
+                                message: "analyzeSequence failed: \(error.localizedDescription)"
+                            )))
+                            continuation.finish(throwing: error)
+                        }
+                    }
+                    let collectorMonitor = Task {
+                        do {
+                            let segments = try await collector.value
+                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
+                                source: "apple.results",
+                                message: "result stream finished segments=\(segments.count)"
+                            )))
+                        } catch is CancellationError {
+                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
+                                source: "apple.results",
+                                message: "result stream cancelled"
+                            )))
+                        } catch {
+                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
+                                source: "apple.results",
+                                message: "result stream failed: \(error.localizedDescription)"
+                            )))
+                            continuation.finish(throwing: error)
+                        }
+                    }
+                    defer {
+                        inputContinuation?.finish()
+                        analyzerTask.cancel()
+                        collector.cancel()
+                        detectorCollector?.cancel()
+                        analyzerMonitor.cancel()
+                        collectorMonitor.cancel()
+                    }
+
+                    var processedDuration: TimeInterval = 0
+                    var inputCount = 0
+                    var inputClock = AppleAnalyzerInputClock()
+                    let streamResampler = StreamingAudioResampler(
+                        targetSampleRate: analysisFormat.sampleRate,
+                        targetChannelCount: 1
+                    )
+                    let fallbackDetector = EnergyVoiceActivityDetector()
+                    let shouldReportFallbackVAD = reportedSpeechDetector == nil
+                        && options.transcription.voiceActivityDetection.mode != .disabled
+
+                    func yieldConvertedBuffer(_ converted: (buffer: AVAudioPCMBuffer, startTime: TimeInterval)) {
+                        let analyzerStartTime = inputClock.claimStartTime(
+                            sourceStartTime: converted.startTime,
+                            frameCount: Int(converted.buffer.frameLength),
+                            sampleRate: converted.buffer.format.sampleRate
+                        )
+                        let analyzerEndTime = analyzerStartTime + Double(converted.buffer.frameLength) / converted.buffer.format.sampleRate
+                        processedDuration = max(processedDuration, analyzerEndTime)
+                        continuation.yield(.progress(TranscriptionProgress(processedDuration: processedDuration)))
+                        inputCount += 1
+                        if inputCount <= 5 || inputCount.isMultiple(of: 20) {
+                            let adjusted = analyzerStartTime > converted.startTime + 0.000_001
+                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
+                                source: "apple.input",
+                                message: "chunk #\(inputCount) start=\(analyzerStartTime.formattedDebug)\(adjusted ? " sourceStart=\(converted.startTime.formattedDebug)" : "") frames=\(converted.buffer.frameLength) format=\(describe(format: converted.buffer.format))",
+                                time: analyzerStartTime
+                            )))
+                        }
+                        let input = Speech.AnalyzerInput(buffer: converted.buffer)
+                        if let inputContinuation {
+                            inputContinuation.yield(input)
+                        } else {
+                            continuation.yield(.diagnostic(TranscriptionDiagnostic(
+                                source: "apple.input",
+                                message: "input continuation missing",
+                                time: analyzerStartTime
+                            )))
+                        }
+                    }
+
+                    for try await chunk in audio {
+                        try Task.checkCancellation()
+
+                        continuation.yield(.audioLevel(AudioLevelMeter.measure(samples: chunk.samples, time: chunk.startTime)))
+                        if shouldReportFallbackVAD {
+                            continuation.yield(.voiceActivity(try fallbackDetector.analyze(chunk)))
+                        }
+                        if let converted = try buffer(from: chunk, using: streamResampler, outputFormat: analysisFormat) {
+                            yieldConvertedBuffer(converted)
+                        }
+                    }
+
+                    if let tail = try streamResampler.flush(), !tail.samples.isEmpty {
+                        let tailBuffer = try pcm16MonoBuffer(samples: tail.samples, format: analysisFormat)
+                        yieldConvertedBuffer((buffer: tailBuffer, startTime: tail.startTime))
+                    }
+
+                    inputContinuation?.finish()
+                    try await analyzerTask.value
+                    if let detectorCollector {
+                        try await detectorCollector.value
+                    }
+                    _ = try await collector.value
+                    let finalUpdate = await coordinator.finish()
+                    for event in finalUpdate.events {
+                        continuation.yield(event)
+                    }
+                    let committedSegments = await coordinator.committedSegments()
+                    continuation.yield(.completed(Transcript(
+                        segments: committedSegments,
+                        language: SpeechLanguage(code: supportedLocale.identifier),
+                        duration: processedDuration,
+                        backend: backend
+                    )))
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish(throwing: CancellationError())
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func segment(
+        from result: Speech.SpeechTranscriber.Result,
+        includeWords: Bool
+    ) -> TranscriptSegment {
+        segment(text: result.text, range: result.range, includeWords: includeWords)
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    private nonisolated static func segment(
+        from result: Speech.DictationTranscriber.Result,
+        includeWords: Bool
+    ) -> TranscriptSegment {
+        segment(text: result.text, range: result.range, includeWords: includeWords)
+    }
+
+    @available(macOS 26.0, iOS 26.0, *)
+    internal nonisolated static func segment(
+        text: AttributedString,
+        range: CMTimeRange,
+        includeWords: Bool = true
+    ) -> TranscriptSegment {
+        let start = range.start.seconds.finiteOrZero
+        let duration = range.duration.seconds.finiteOrZero
+        let end = start + max(0, duration)
+        let plainText = String(text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let runs: [AppleSpeechAttributedRun] = text.runs.map { run in
+            let piece = String(text[run.range].characters)
+            var runStart: TimeInterval?
+            var runEnd: TimeInterval?
+            if let timeRange = run.audioTimeRange,
+               timeRange.start.seconds.isFinite,
+               timeRange.duration.seconds.isFinite {
+                let s = max(0, timeRange.start.seconds)
+                runStart = s
+                runEnd = s + max(0, timeRange.duration.seconds)
+            }
+            return AppleSpeechAttributedRun(
+                text: piece,
+                startTime: runStart,
+                endTime: runEnd,
+                confidence: run.transcriptionConfidence
+            )
+        }
+
+        let words = includeWords
+            ? AppleSpeechRunWordExtractor.extractWords(
+                from: runs,
+                segmentStartTime: start,
+                segmentEndTime: end
+            )
+            : []
+        let confidence = AppleSpeechRunWordExtractor.averageConfidence(from: runs)
+
+        return TranscriptSegment(
+            text: plainText,
+            startTime: start,
+            endTime: end,
+            words: words,
+            confidence: confidence
+        )
     }
 
     private nonisolated static func shouldLogLiveResult(number: Int, isFinal: Bool) -> Bool {
@@ -1193,10 +1670,5 @@ private extension Double {
     var formattedDebug: String {
         String(format: "%.3f", self)
     }
-}
-
-private struct TranscriptTextToken {
-    var normalized: String
-    var range: Range<String.Index>
 }
 #endif

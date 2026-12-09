@@ -1,6 +1,10 @@
 @testable import CarbocationAppleSpeechRuntime
 import AVFoundation
 import CarbocationLocalSpeech
+#if canImport(Speech) && CARBOCATION_HAS_MODERN_SPEECH
+import CoreMedia
+import Speech
+#endif
 import XCTest
 
 final class CarbocationAppleSpeechRuntimeTests: XCTestCase {
@@ -33,7 +37,7 @@ final class CarbocationAppleSpeechRuntimeTests: XCTestCase {
         ))
 
         XCTAssertTrue(unsupported.contains(.translation))
-        XCTAssertTrue(unsupported.contains(.wordTimestamps))
+        XCTAssertFalse(unsupported.contains(.wordTimestamps))
         XCTAssertFalse(unsupported.contains(.diarization))
     }
 
@@ -87,4 +91,240 @@ final class CarbocationAppleSpeechRuntimeTests: XCTestCase {
         XCTAssertEqual(file.processingFormat.sampleRate, 16_000, accuracy: 0.01)
         XCTAssertEqual(file.processingFormat.channelCount, 1)
     }
+
+    func testPrepareAnalysisAudioFileReusesMatchingPCM16MonoFileWithoutTempCopy() async throws {
+        let audio = PreparedAudio(
+            samples: [0.0, 0.25, -0.25, 0.5, -0.5],
+            sampleRate: 16_000
+        )
+        let url = try AppleSpeechEngine.writeTemporaryAudioFile(audio)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let prepared = try await AppleSpeechEngine.prepareAnalysisAudioFile(from: url)
+        XCTAssertNil(prepared.temporaryURL)
+        XCTAssertEqual(prepared.file.processingFormat.sampleRate, 16_000, accuracy: 0.01)
+        XCTAssertEqual(prepared.file.processingFormat.channelCount, 1)
+        XCTAssertEqual(prepared.file.length, AVAudioFramePosition(audio.samples.count))
+    }
+
+    func testPrepareAnalysisAudioFileStreamTranscodes48kStereoTo16kMonoPCM16() async throws {
+        let sourceURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cls-apple-speech-48k-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: sourceURL) }
+
+        let sampleRate = 48_000.0
+        let frames = 9_600 // 200 ms
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 2,
+            interleaved: false
+        ),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+              let channels = buffer.floatChannelData
+        else {
+            XCTFail("Could not allocate test audio buffer.")
+            return
+        }
+        buffer.frameLength = AVAudioFrameCount(frames)
+        for index in 0..<frames {
+            let sample = Float(0.4 * sin(2.0 * Double.pi * 440.0 * Double(index) / sampleRate))
+            channels[0][index] = sample
+            channels[1][index] = sample
+        }
+        var settings = format.settings
+        settings[AVLinearPCMIsNonInterleaved] = false
+        do {
+            let file = try AVAudioFile(
+                forWriting: sourceURL,
+                settings: settings,
+                commonFormat: .pcmFormatFloat32,
+                interleaved: false
+            )
+            try file.write(from: buffer)
+        }
+
+        let prepared = try await AppleSpeechEngine.prepareAnalysisAudioFile(from: sourceURL)
+        defer {
+            if let temp = prepared.temporaryURL {
+                try? FileManager.default.removeItem(at: temp)
+            }
+        }
+
+        XCTAssertNotNil(prepared.temporaryURL)
+        let asbd = prepared.file.fileFormat.streamDescription.pointee
+        XCTAssertEqual(asbd.mFormatID, kAudioFormatLinearPCM)
+        XCTAssertEqual(asbd.mBitsPerChannel, 16)
+        XCTAssertEqual(asbd.mFormatFlags & kAudioFormatFlagIsFloat, 0)
+        XCTAssertEqual(prepared.file.fileFormat.sampleRate, 16_000, accuracy: 0.01)
+        XCTAssertEqual(prepared.file.fileFormat.channelCount, 1)
+        let duration = Double(prepared.file.length) / prepared.file.processingFormat.sampleRate
+        XCTAssertEqual(duration, 0.2, accuracy: 0.02)
+    }
+
+    func testRunWordExtractorMergesSubwordsSplitsMultiWordRunsAndPreservesConfidence() {
+        let runs: [AppleSpeechAttributedRun] = [
+            AppleSpeechAttributedRun(text: "Don", startTime: 0.10, endTime: 0.22, confidence: 0.9),
+            AppleSpeechAttributedRun(text: "'t", startTime: 0.22, endTime: 0.30, confidence: 0.7),
+            AppleSpeechAttributedRun(text: " ", startTime: nil, endTime: nil, confidence: nil),
+            AppleSpeechAttributedRun(text: "New York", startTime: 0.40, endTime: 1.10, confidence: 0.95),
+            AppleSpeechAttributedRun(text: "!", startTime: nil, endTime: nil, confidence: nil)
+        ]
+
+        let words = AppleSpeechRunWordExtractor.extractWords(
+            from: runs,
+            segmentStartTime: 0.0,
+            segmentEndTime: 1.2
+        )
+
+        XCTAssertEqual(words.map(\.text), ["Don't", "New", "York!"])
+        XCTAssertEqual(words[0].startTime, 0.10, accuracy: 0.001)
+        XCTAssertEqual(words[0].endTime, 0.30, accuracy: 0.001)
+        XCTAssertEqual(words[0].confidence ?? 0, 0.80, accuracy: 0.001)
+
+        XCTAssertEqual(words[1].startTime, 0.40, accuracy: 0.001)
+        XCTAssertEqual(words[1].endTime, 0.70, accuracy: 0.001)
+        XCTAssertEqual(words[2].startTime, 0.70, accuracy: 0.001)
+        XCTAssertEqual(words[2].endTime, 1.10, accuracy: 0.001)
+        XCTAssertEqual(words[2].confidence ?? 0, 0.95, accuracy: 0.001)
+    }
+
+    func testRunWordExtractorReturnsEmptyWhenNoRunsCarryTimestamps() {
+        let runs = [
+            AppleSpeechAttributedRun(text: "Hello world", startTime: nil, endTime: nil, confidence: 0.9)
+        ]
+        let words = AppleSpeechRunWordExtractor.extractWords(
+            from: runs,
+            segmentStartTime: 0,
+            segmentEndTime: 1
+        )
+        XCTAssertTrue(words.isEmpty)
+    }
+
+    func testUncommittedSegmentPreservesAndTrimsWordTimestampsForLiveDeduplication() {
+        let committed = [
+            TranscriptSegment(
+                text: "Hello world",
+                startTime: 0.0,
+                endTime: 1.0,
+                words: [
+                    TranscriptWord(text: "Hello", startTime: 0.0, endTime: 0.4),
+                    TranscriptWord(text: "world", startTime: 0.5, endTime: 1.0)
+                ]
+            )
+        ]
+        let cumulative = TranscriptSegment(
+            text: "Hello world, how are you?",
+            startTime: 0.0,
+            endTime: 2.5,
+            words: [
+                TranscriptWord(text: "Hello", startTime: 0.0, endTime: 0.4, confidence: 0.95),
+                TranscriptWord(text: "world,", startTime: 0.5, endTime: 1.0, confidence: 0.92),
+                TranscriptWord(text: "how", startTime: 1.2, endTime: 1.5, confidence: 0.90),
+                TranscriptWord(text: "are", startTime: 1.6, endTime: 1.9, confidence: 0.88),
+                TranscriptWord(text: "you?", startTime: 2.0, endTime: 2.5, confidence: 0.96)
+            ]
+        )
+
+        let uncommitted = AppleSpeechEngine.uncommittedSegment(from: cumulative, after: committed)
+
+        XCTAssertEqual(uncommitted?.text, "how are you?")
+        XCTAssertEqual(uncommitted?.words.map(\.text), ["how", "are", "you?"])
+        XCTAssertEqual(uncommitted?.startTime ?? -1, 1.2, accuracy: 0.001)
+        XCTAssertEqual(uncommitted?.endTime ?? -1, 2.5, accuracy: 0.001)
+        XCTAssertEqual(uncommitted?.words.first?.startTime ?? -1, 1.2, accuracy: 0.001)
+        XCTAssertEqual(uncommitted?.words.last?.endTime ?? -1, 2.5, accuracy: 0.001)
+    }
+
+    func testAppleSpeechSegmentWordsEnableWordLevelSpeakerAttributionSplitting() {
+        let runs: [AppleSpeechAttributedRun] = [
+            AppleSpeechAttributedRun(text: "Good ", startTime: 0.0, endTime: 0.4, confidence: 0.95),
+            AppleSpeechAttributedRun(text: "morning ", startTime: 0.4, endTime: 0.9, confidence: 0.94),
+            AppleSpeechAttributedRun(text: "everyone ", startTime: 1.1, endTime: 1.7, confidence: 0.93),
+            AppleSpeechAttributedRun(text: "welcome.", startTime: 1.7, endTime: 2.3, confidence: 0.96)
+        ]
+        let words = AppleSpeechRunWordExtractor.extractWords(
+            from: runs,
+            segmentStartTime: 0.0,
+            segmentEndTime: 2.3
+        )
+        let transcript = Transcript(segments: [
+            TranscriptSegment(
+                text: "Good morning everyone welcome.",
+                startTime: 0.0,
+                endTime: 2.3,
+                words: words
+            )
+        ])
+        let speakerA = SpeakerID(rawValue: "S1")
+        let speakerB = SpeakerID(rawValue: "S2")
+        let diarization = DiarizationResult(
+            turns: [
+                SpeakerTurn(speaker: speakerA, startTime: 0.0, endTime: 1.0),
+                SpeakerTurn(speaker: speakerB, startTime: 1.0, endTime: 2.4)
+            ],
+            speakers: [Speaker(id: speakerA), Speaker(id: speakerB)],
+            duration: 2.4
+        )
+
+        let merged = SpeakerAttributionMerger.merge(
+            transcript: transcript,
+            diarization: diarization,
+            policy: .preferStandardWordLevel
+        )
+
+        XCTAssertEqual(merged.transcript.segments.count, 2)
+        XCTAssertEqual(merged.transcript.segments[0].speaker, speakerA)
+        XCTAssertEqual(merged.transcript.segments[0].text, "Good morning")
+        XCTAssertEqual(merged.transcript.segments[1].speaker, speakerB)
+        XCTAssertEqual(merged.transcript.segments[1].text, "everyone welcome.")
+    }
+
+#if canImport(Speech) && CARBOCATION_HAS_MODERN_SPEECH
+    func testModernAttributedStringBridgeExtractsSpeechAttributes() {
+        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+
+        var first = AttributedString("Hello ")
+        first.audioTimeRange = CMTimeRange(
+            start: CMTime(seconds: 0.25, preferredTimescale: 600),
+            duration: CMTime(seconds: 0.45, preferredTimescale: 600)
+        )
+        first.transcriptionConfidence = 0.92
+
+        var second = AttributedString("world")
+        second.audioTimeRange = CMTimeRange(
+            start: CMTime(seconds: 0.75, preferredTimescale: 600),
+            duration: CMTime(seconds: 0.55, preferredTimescale: 600)
+        )
+        second.transcriptionConfidence = 0.88
+
+        var combined = first
+        combined.append(second)
+        let segmentRange = CMTimeRange(
+            start: CMTime(seconds: 0.25, preferredTimescale: 600),
+            duration: CMTime(seconds: 1.05, preferredTimescale: 600)
+        )
+
+        let segmentWithWords = AppleSpeechEngine.segment(
+            text: combined,
+            range: segmentRange,
+            includeWords: true
+        )
+        XCTAssertEqual(segmentWithWords.text, "Hello world")
+        XCTAssertEqual(segmentWithWords.words.map(\.text), ["Hello", "world"])
+        XCTAssertEqual(segmentWithWords.words[0].startTime, 0.25, accuracy: 0.005)
+        XCTAssertEqual(segmentWithWords.words[0].endTime, 0.70, accuracy: 0.005)
+        XCTAssertEqual(segmentWithWords.words[1].startTime, 0.75, accuracy: 0.005)
+        XCTAssertEqual(segmentWithWords.words[1].endTime, 1.30, accuracy: 0.005)
+        XCTAssertEqual(segmentWithWords.confidence ?? 0, 0.90, accuracy: 0.001)
+
+        let segmentWithoutWords = AppleSpeechEngine.segment(
+            text: combined,
+            range: segmentRange,
+            includeWords: false
+        )
+        XCTAssertTrue(segmentWithoutWords.words.isEmpty)
+        XCTAssertEqual(segmentWithoutWords.confidence ?? 0, 0.90, accuracy: 0.001)
+    }
+#endif
 }
