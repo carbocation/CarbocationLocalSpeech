@@ -788,4 +788,68 @@ final class CarbocationLocalSpeechUITests: XCTestCase {
 
         XCTAssertTrue(snapshot.volatileLiveBubbleText.hasPrefix("... hacking "))
     }
+
+    func testLiveTranscriptTurnAppliesSpeakerIdentityMapCoalescesMergesAndReversesOnUnmerge() {
+        let speaker0 = SpeakerID(rawValue: "speaker_0")
+        let speaker1 = SpeakerID(rawValue: "speaker_1")
+        let speaker2 = SpeakerID(rawValue: "speaker_2")
+
+        let snapshot = LiveTranscriptDebugSnapshot(events: [
+            .snapshot(StreamingTranscriptSnapshot(
+                stable: Transcript(segments: [
+                    TranscriptSegment(text: "Welcome everyone.", startTime: 0, endTime: 2, speaker: speaker0),
+                    TranscriptSegment(text: "I'm Michael Che.", startTime: 2, endTime: 4, speaker: speaker1),
+                    TranscriptSegment(text: "I'm Colin Jost.", startTime: 4, endTime: 6, speaker: speaker0),
+                    TranscriptSegment(text: "And here is tonight's news.", startTime: 6, endTime: 8, speaker: speaker2)
+                ]),
+                volatile: Transcript(segments: [
+                    TranscriptSegment(text: "Live from New York", startTime: 8, endTime: 9, speaker: speaker2)
+                ])
+            ))
+        ])
+
+        XCTAssertEqual(snapshot.stableTurns.count, 4)
+        XCTAssertEqual(
+            LiveTranscriptTurn.detectedSpeakerIDs(in: snapshot.stableTurns),
+            [speaker0, speaker1, speaker2]
+        )
+
+        var map = SpeakerIdentityMap()
+        map.setDisplayName("Colin Jost", for: speaker0)
+        map.setDisplayName("Michael Che", for: speaker1)
+        map.merge(speaker2, into: speaker0)
+
+        let mappedTurns = LiveTranscriptTurn.applying(map, to: snapshot.stableTurns)
+        XCTAssertEqual(mappedTurns.count, 3)
+        XCTAssertEqual(mappedTurns[0].speakerLabel, "Colin Jost")
+        XCTAssertEqual(mappedTurns[1].speakerLabel, "Michael Che")
+        XCTAssertEqual(mappedTurns[2].speaker, speaker0)
+        XCTAssertEqual(mappedTurns[2].speakerLabel, "Colin Jost")
+        XCTAssertEqual(mappedTurns[2].text, "I'm Colin Jost. And here is tonight's news.")
+        XCTAssertEqual(mappedTurns[2].endTime, 8, accuracy: 0.001)
+
+        XCTAssertEqual(snapshot.volatileLiveBubbleText(applying: map), "[Colin Jost] Live from New York")
+        XCTAssertEqual(
+            snapshot.formattedTranscriptText(applying: map),
+            """
+            Colin Jost:
+            Welcome everyone.
+
+            Michael Che:
+            I'm Michael Che.
+
+            Colin Jost:
+            I'm Colin Jost. And here is tonight's news.
+
+            [Colin Jost] Live from New York
+            """
+        )
+
+        // Unmerging restores the original separate turn without mutating snapshot.
+        map.unmerge(speaker2)
+        let unmergedTurns = LiveTranscriptTurn.applying(map, to: snapshot.stableTurns)
+        XCTAssertEqual(unmergedTurns.count, 4)
+        XCTAssertEqual(unmergedTurns[3].speaker, speaker2)
+        XCTAssertEqual(unmergedTurns[3].speakerLabel, "Speaker 2")
+    }
 }

@@ -50,6 +50,7 @@ enum CLSSmokeTranscriptionExportBuilder {
         transcript: Transcript,
         analysisResult: SpeechAnalysisResult,
         processingDuration: TimeInterval?,
+        speakerIdentityMap: SpeakerIdentityMap = SpeakerIdentityMap(),
         generatedAt: Date = Date()
     ) throws -> CLSSmokeTranscriptionExportDocument {
         let sourceFileName = normalizedSourceFileName(sourceFileName)
@@ -58,6 +59,7 @@ enum CLSSmokeTranscriptionExportBuilder {
             transcript: transcript,
             analysisResult: analysisResult,
             processingDuration: processingDuration,
+            speakerIdentityMap: speakerIdentityMap,
             generatedAt: generatedAt
         )
         return CLSSmokeTranscriptionExportDocument(archiveData: archiveData)
@@ -68,14 +70,17 @@ enum CLSSmokeTranscriptionExportBuilder {
         transcript: Transcript,
         analysisResult: SpeechAnalysisResult,
         processingDuration: TimeInterval?,
+        speakerIdentityMap: SpeakerIdentityMap,
         generatedAt: Date
     ) throws -> Data {
-        let transcriptForPlainText = transcript
+        let mappedAnalysisResult = analysisResult.applying(speakerIdentityMap)
+        let mappedTranscript = transcript.applying(speakerIdentityMap)
+        let transcriptForPlainText = mappedTranscript
         let attributedTranscript = speakerAttributedTranscript(
-            displayTranscript: transcript,
-            analysisResult: analysisResult
+            displayTranscript: mappedTranscript,
+            analysisResult: mappedAnalysisResult
         )
-        let diarization = analysisResult.diarization
+        let diarization = mappedAnalysisResult.diarization
 
         var artifacts: [CLSSmokeExportArtifact] = []
         var entries: [CLSSmokeZIPArchive.Entry] = []
@@ -106,13 +111,13 @@ enum CLSSmokeTranscriptionExportBuilder {
         )
 
         let exportSource = TranscriptExportSource(
-            transcript: attributedTranscript ?? transcript,
+            transcript: attributedTranscript ?? mappedTranscript,
             diarization: diarization,
             speakers: diarization?.speakers ?? [],
             title: defaultTranscriptTitle(sourceFileName: sourceFileName),
             sourceFileName: sourceFileName,
             generatedAt: generatedAt
-        )
+        ).applying(speakerIdentityMap)
         for format in [TranscriptExportFormat.json, .srt, .webVTT, .markdownMinutes] {
             let baseName = format == .markdownMinutes ? "meeting-minutes" : "transcript"
             let artifact = try TranscriptExporter.export(
@@ -134,7 +139,7 @@ enum CLSSmokeTranscriptionExportBuilder {
             mediaType: "application/json",
             role: "analysisResult",
             description: "Raw SpeechAnalysisResult encoded from the local speech package.",
-            data: try encodeJSON(analysisResult)
+            data: try encodeJSON(mappedAnalysisResult)
         )
 
         appendFile(
@@ -145,7 +150,7 @@ enum CLSSmokeTranscriptionExportBuilder {
             data: try encodeJSON(CLSSmokeDiagnosticsFile(
                 sourceFileName: sourceFileName,
                 generatedAt: generatedAt,
-                diagnostics: analysisResult.diagnostics
+                diagnostics: mappedAnalysisResult.diagnostics
             ))
         )
 

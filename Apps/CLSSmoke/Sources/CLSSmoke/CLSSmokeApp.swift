@@ -321,6 +321,10 @@ private struct CLSSmokeRootView: View {
     @State private var showLiveLog = false
     @State private var showFileDiagnostics = false
     @State private var recentlyCopiedFileTranscript = false
+    @State private var liveSpeakerIdentityMap = SpeakerIdentityMap()
+    @State private var fileSpeakerIdentityMap = SpeakerIdentityMap()
+    @State private var editingFileSpeaker: SpeakerID?
+    @State private var showFileSpeakerDirectory = false
     @State private var liveDiagnostics = CLSSmokeLiveDiagnosticsState()
 
     private let maximumRetainedEvents = 1_000
@@ -829,6 +833,7 @@ private struct CLSSmokeRootView: View {
             showsEventStream: $showLiveLog,
             showsEventStreamByDefault: false,
             showsHeaderLogToggle: true,
+            speakerIdentityMap: $liveSpeakerIdentityMap,
             copyAllEventDescriptions: {
                 copyEventDescriptions(liveDiagnostics.eventDescriptions)
             },
@@ -1451,8 +1456,11 @@ private struct CLSSmokeRootView: View {
         _ transcript: Transcript,
         analysisResult: SpeechAnalysisResult?
     ) -> some View {
-        let turns = LiveTranscriptTurn.turns(from: transcript.segments)
-        let diarization = analysisResult?.diarization
+        let rawTurns = LiveTranscriptTurn.turns(from: transcript.segments)
+        let rawSpeakers = LiveTranscriptTurn.detectedSpeakerIDs(in: rawTurns)
+        let canonicalSpeakers = fileSpeakerIdentityMap.canonicalSpeakerIDs(from: rawSpeakers)
+        let turns = LiveTranscriptTurn.applying(fileSpeakerIdentityMap, to: rawTurns)
+        let diarization = analysisResult?.diarization.map { $0.applying(fileSpeakerIdentityMap) }
         let diagnostics = analysisResult?.diagnostics ?? []
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -1468,6 +1476,22 @@ private struct CLSSmokeRootView: View {
                     .truncationMode(.tail)
 
                 Spacer(minLength: 8)
+
+                if !canonicalSpeakers.isEmpty {
+                    Button {
+                        showFileSpeakerDirectory.toggle()
+                    } label: {
+                        Label("Speakers (\(canonicalSpeakers.count))", systemImage: "person.2")
+                    }
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .popover(isPresented: $showFileSpeakerDirectory, arrowEdge: .bottom) {
+                        SpeakerDirectoryPopoverView(
+                            availableSpeakers: rawSpeakers,
+                            identityMap: $fileSpeakerIdentityMap
+                        )
+                    }
+                }
 
                 if !transcript.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button {
@@ -1506,10 +1530,34 @@ private struct CLSSmokeRootView: View {
 
             Divider()
 
+            if let activeSpeaker = editingFileSpeaker {
+                let canonicalActive = fileSpeakerIdentityMap.canonicalID(for: activeSpeaker)
+                if canonicalSpeakers.contains(canonicalActive) {
+                    SpeakerRenameBarView(
+                        speaker: canonicalActive,
+                        availableSpeakers: canonicalSpeakers,
+                        identityMap: $fileSpeakerIdentityMap,
+                        onDismiss: {
+                            editingFileSpeaker = nil
+                        }
+                    )
+                    Divider()
+                }
+            }
+
             ScrollView {
                 SpeakerTranscriptTurnsView(
                     turns: turns,
-                    emptyStateMessage: "No transcript text returned."
+                    emptyStateMessage: "No transcript text returned.",
+                    highlightedSpeaker: editingFileSpeaker.map { fileSpeakerIdentityMap.canonicalID(for: $0) },
+                    onSelectSpeaker: { speaker in
+                        let canonical = fileSpeakerIdentityMap.canonicalID(for: speaker)
+                        if editingFileSpeaker.map({ fileSpeakerIdentityMap.canonicalID(for: $0) }) == canonical {
+                            editingFileSpeaker = nil
+                        } else {
+                            editingFileSpeaker = canonical
+                        }
+                    }
                 )
                 .padding(.horizontal, 24)
                 .padding(.vertical, 18)
@@ -2094,6 +2142,8 @@ private struct CLSSmokeRootView: View {
         fileTranscript = nil
         fileAnalysisResult = nil
         fileProcessingDuration = nil
+        fileSpeakerIdentityMap = SpeakerIdentityMap()
+        editingFileSpeaker = nil
         clearFileTranscriptionExport()
         fileStatusTone = .secondary
         fileStatusMessage = "Selected \(url.lastPathComponent)."
@@ -2154,6 +2204,8 @@ private struct CLSSmokeRootView: View {
         fileTranscript = nil
         fileAnalysisResult = nil
         fileProcessingDuration = nil
+        fileSpeakerIdentityMap = SpeakerIdentityMap()
+        editingFileSpeaker = nil
         clearFileTranscriptionExport()
         isFileTranscribing = true
         fileStatusTone = .listening
@@ -2541,7 +2593,8 @@ private struct CLSSmokeRootView: View {
                 sourceFileName: sourceFileName,
                 transcript: transcript,
                 analysisResult: analysisResult,
-                processingDuration: fileProcessingDuration
+                processingDuration: fileProcessingDuration,
+                speakerIdentityMap: fileSpeakerIdentityMap
             )
             fileTranscriptionExportDefaultFilename = CLSSmokeTranscriptionExportBuilder.defaultArchiveFileName(
                 sourceFileName: sourceFileName
@@ -3006,7 +3059,7 @@ private struct CLSSmokeRootView: View {
     }
 
     private func copyTranscript(_ snapshot: LiveTranscriptDebugSnapshot) {
-        copyToPasteboard(snapshot.formattedTranscriptText)
+        copyToPasteboard(snapshot.formattedTranscriptText(applying: liveSpeakerIdentityMap))
     }
 
     private func copyToPasteboard(_ text: String) {
@@ -3273,6 +3326,7 @@ private struct CLSSmokeRootView: View {
         visibleTranscriptSnapshot = LiveTranscriptDebugSnapshot()
         currentTranscriptWERReport = nil
         lastCurrentTranscriptWERUpdateDate = .distantPast
+        liveSpeakerIdentityMap = SpeakerIdentityMap()
         liveDiagnostics.reset()
         resetDiagnosticThrottleState()
     }

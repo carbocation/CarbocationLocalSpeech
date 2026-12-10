@@ -141,6 +141,53 @@ public struct LiveTranscriptTurn: Identifiable, Equatable, Sendable {
         return blocks.joined(separator: hasSpeakers ? "\n\n" : "\n")
     }
 
+    /// Applies user-assigned speaker display names and "same person" aliases/merges
+    /// non-destructively, coalescing adjacent turns that now resolve to the same speaker.
+    public static func applying(
+        _ identityMap: SpeakerIdentityMap,
+        to turns: [LiveTranscriptTurn]
+    ) -> [LiveTranscriptTurn] {
+        guard !identityMap.isEmpty else { return turns }
+        var mapped: [LiveTranscriptTurn] = []
+        mapped.reserveCapacity(turns.count)
+
+        for turn in turns {
+            let canonicalSpeaker = turn.speaker.map { identityMap.canonicalID(for: $0) }
+            let resolvedLabel = canonicalSpeaker.map { identityMap.displayName(for: $0) }
+            if var last = mapped.last,
+               let canonicalSpeaker,
+               last.speaker == canonicalSpeaker {
+                last.text = Self.appendTurnText(turn.text, to: last.text)
+                last.endTime = max(last.endTime, turn.endTime)
+                last.speakerLabel = resolvedLabel
+                mapped[mapped.count - 1] = last
+            } else {
+                mapped.append(LiveTranscriptTurn(
+                    id: turn.id,
+                    speaker: canonicalSpeaker,
+                    speakerLabel: resolvedLabel,
+                    text: turn.text,
+                    startTime: turn.startTime,
+                    endTime: turn.endTime
+                ))
+            }
+        }
+        return mapped
+    }
+
+    /// Returns the ordered list of unique attributed `SpeakerID`s appearing in `turns`.
+    public static func detectedSpeakerIDs(in turns: [LiveTranscriptTurn]) -> [SpeakerID] {
+        var result: [SpeakerID] = []
+        var seen = Set<SpeakerID>()
+        for turn in turns {
+            guard let speaker = turn.speaker else { continue }
+            if seen.insert(speaker).inserted {
+                result.append(speaker)
+            }
+        }
+        return result
+    }
+
     internal static func isAttachingPunctuation(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -182,19 +229,7 @@ public struct LiveTranscriptTurn: Identifiable, Equatable, Sendable {
     }
 
     public static func displayName(for speaker: SpeakerID) -> String {
-        let parts = speaker.rawValue.split(separator: "_")
-        if parts.count >= 4,
-           parts[0] == "recovery",
-           parts[2] == "speaker",
-           let index = parts.last {
-            return "Speaker \(index) (recovery \(parts[1]))"
-        }
-        if parts.count >= 2,
-           parts[0] == "speaker",
-           let index = parts.last {
-            return "Speaker \(index)"
-        }
-        return speaker.rawValue
+        SpeakerIdentityMap.defaultDisplayName(for: speaker)
     }
 
     public static func speakerAccentColor(for speaker: SpeakerID?) -> Color {
@@ -235,19 +270,25 @@ public struct SpeakerTranscriptTurnsView: View {
     public var volatileHasAttributedSpeaker: Bool
     public var emptyStateMessage: String
     public var emptyStateDetail: String?
+    public var highlightedSpeaker: SpeakerID?
+    public var onSelectSpeaker: ((SpeakerID) -> Void)?
 
     public init(
         turns: [LiveTranscriptTurn],
         volatileText: String = "",
         volatileHasAttributedSpeaker: Bool = false,
         emptyStateMessage: String = "Waiting for speech...",
-        emptyStateDetail: String? = nil
+        emptyStateDetail: String? = nil,
+        highlightedSpeaker: SpeakerID? = nil,
+        onSelectSpeaker: ((SpeakerID) -> Void)? = nil
     ) {
         self.turns = turns
         self.volatileText = volatileText
         self.volatileHasAttributedSpeaker = volatileHasAttributedSpeaker
         self.emptyStateMessage = emptyStateMessage
         self.emptyStateDetail = emptyStateDetail
+        self.highlightedSpeaker = highlightedSpeaker
+        self.onSelectSpeaker = onSelectSpeaker
     }
 
     private var showsSpeakerBadges: Bool {
@@ -295,21 +336,33 @@ public struct SpeakerTranscriptTurnsView: View {
 
     private func turnRow(_ turn: LiveTranscriptTurn) -> some View {
         let accent = LiveTranscriptTurn.speakerAccentColor(for: turn.speaker)
+        let isHighlighted = turn.speaker != nil && turn.speaker == highlightedSpeaker
         return VStack(alignment: .leading, spacing: 4) {
             if showsSpeakerBadges {
                 HStack(spacing: 8) {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(accent)
-                            .frame(width: 7, height: 7)
-                        Text(turn.speakerLabel ?? "Unattributed")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(turn.speaker != nil ? accent : .secondary)
+                    if let speaker = turn.speaker, let onSelectSpeaker {
+                        Button {
+                            onSelectSpeaker(speaker)
+                        } label: {
+                            speakerBadgePill(
+                                label: turn.speakerLabel ?? "Unattributed",
+                                accent: accent,
+                                isAttributed: true,
+                                isInteractive: true,
+                                isHighlighted: isHighlighted
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to rename or merge speaker")
+                    } else {
+                        speakerBadgePill(
+                            label: turn.speakerLabel ?? "Unattributed",
+                            accent: accent,
+                            isAttributed: turn.speaker != nil,
+                            isInteractive: false,
+                            isHighlighted: false
+                        )
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(accent.opacity(turn.speaker != nil ? 0.12 : 0.08))
-                    .clipShape(Capsule())
 
                     Text(LiveTranscriptTurn.formatTimestamp(turn.startTime))
                         .font(.caption2.monospacedDigit())
@@ -326,6 +379,38 @@ public struct SpeakerTranscriptTurnsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 2)
+    }
+
+    private func speakerBadgePill(
+        label: String,
+        accent: Color,
+        isAttributed: Bool,
+        isInteractive: Bool,
+        isHighlighted: Bool
+    ) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(accent)
+                .frame(width: 7, height: 7)
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isAttributed ? accent : .secondary)
+            if isInteractive {
+                Image(systemName: "pencil")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(accent.opacity(isHighlighted ? 0.95 : 0.55))
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
+        .background(accent.opacity(isHighlighted ? 0.22 : (isAttributed ? 0.12 : 0.08)))
+        .clipShape(Capsule())
+        .overlay {
+            if isHighlighted {
+                Capsule()
+                    .stroke(accent.opacity(0.65), lineWidth: 1)
+            }
+        }
     }
 
     private var volatileRow: some View {
@@ -360,9 +445,12 @@ public struct LiveTranscriptDebugView: View {
     private var emptyStateMessage: String
     private var emptyStateDetail: String?
     private var externalShowsEventStream: Binding<Bool>?
+    private var speakerIdentityMap: Binding<SpeakerIdentityMap>?
     private var showsHeaderLogToggle: Bool
     @State private var internalShowsEventStream: Bool
     @State private var recentlyCopiedTranscript = false
+    @State private var editingSpeaker: SpeakerID?
+    @State private var showSpeakerDirectory = false
     private let liveEventLineLimit = 50
     private let eventStreamDrawerHeight: CGFloat = 190
 
@@ -384,6 +472,7 @@ public struct LiveTranscriptDebugView: View {
         self.emptyStateMessage = emptyStateMessage
         self.emptyStateDetail = emptyStateDetail
         self.externalShowsEventStream = nil
+        self.speakerIdentityMap = nil
         self.showsHeaderLogToggle = true
         self._internalShowsEventStream = State(initialValue: showsEventStreamByDefault)
     }
@@ -397,6 +486,7 @@ public struct LiveTranscriptDebugView: View {
         showsEventStream: Binding<Bool>? = nil,
         showsEventStreamByDefault: Bool = true,
         showsHeaderLogToggle: Bool = true,
+        speakerIdentityMap: Binding<SpeakerIdentityMap>? = nil,
         copyAllEventDescriptions: (() -> Void)? = nil,
         copyTranscript: (() -> Void)? = nil,
         clearTranscript: (() -> Void)? = nil
@@ -412,6 +502,7 @@ public struct LiveTranscriptDebugView: View {
         self.emptyStateMessage = emptyStateMessage
         self.emptyStateDetail = emptyStateDetail
         self.externalShowsEventStream = showsEventStream
+        self.speakerIdentityMap = speakerIdentityMap
         self.showsHeaderLogToggle = showsHeaderLogToggle
         self._internalShowsEventStream = State(initialValue: showsEventStreamByDefault)
     }
@@ -446,7 +537,11 @@ public struct LiveTranscriptDebugView: View {
     }
 
     private func transcriptPanel(_ snapshot: LiveTranscriptDebugSnapshot) -> some View {
-        let scrollToken = "\(snapshot.stableTurns.count)-\(snapshot.stableTurns.last?.text.count ?? 0)-\(snapshot.volatileText.count)"
+        let effectiveIdentityMap = speakerIdentityMap?.wrappedValue ?? SpeakerIdentityMap()
+        let rawSpeakers = LiveTranscriptTurn.detectedSpeakerIDs(in: snapshot.stableTurns)
+        let canonicalSpeakers = effectiveIdentityMap.canonicalSpeakerIDs(from: rawSpeakers)
+        let displayedTurns = LiveTranscriptTurn.applying(effectiveIdentityMap, to: snapshot.stableTurns)
+        let scrollToken = "\(displayedTurns.count)-\(displayedTurns.last?.text.count ?? 0)-\(snapshot.volatileText.count)"
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 10) {
@@ -465,9 +560,26 @@ public struct LiveTranscriptDebugView: View {
 
                 Spacer(minLength: 8)
 
+                if let identityBinding = speakerIdentityMap, !canonicalSpeakers.isEmpty {
+                    Button {
+                        showSpeakerDirectory.toggle()
+                    } label: {
+                        Label("Speakers (\(canonicalSpeakers.count))", systemImage: "person.2")
+                    }
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .popover(isPresented: $showSpeakerDirectory, arrowEdge: .bottom) {
+                        SpeakerDirectoryPopoverView(
+                            availableSpeakers: rawSpeakers,
+                            identityMap: identityBinding
+                        )
+                    }
+                }
+
                 if snapshot.hasTranscriptText {
                     if let clearTranscriptAction {
                         Button {
+                            editingSpeaker = nil
                             clearTranscriptAction()
                         } label: {
                             Label("Clear", systemImage: "trash")
@@ -480,7 +592,7 @@ public struct LiveTranscriptDebugView: View {
                         if let copyTranscriptAction {
                             copyTranscriptAction()
                         } else {
-                            copyTranscript(snapshot)
+                            copyTranscript(snapshot, identityMap: effectiveIdentityMap)
                         }
                         recentlyCopiedTranscript = true
                         Task { @MainActor in
@@ -515,15 +627,40 @@ public struct LiveTranscriptDebugView: View {
 
             Divider()
 
+            if let identityBinding = speakerIdentityMap,
+               let activeSpeaker = editingSpeaker {
+                let canonicalActive = effectiveIdentityMap.canonicalID(for: activeSpeaker)
+                if canonicalSpeakers.contains(canonicalActive) {
+                    SpeakerRenameBarView(
+                        speaker: canonicalActive,
+                        availableSpeakers: canonicalSpeakers,
+                        identityMap: identityBinding,
+                        onDismiss: {
+                            editingSpeaker = nil
+                        }
+                    )
+                    Divider()
+                }
+            }
+
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         SpeakerTranscriptTurnsView(
-                            turns: snapshot.stableTurns,
-                            volatileText: snapshot.volatileLiveBubbleText,
+                            turns: displayedTurns,
+                            volatileText: snapshot.volatileLiveBubbleText(applying: effectiveIdentityMap),
                             volatileHasAttributedSpeaker: snapshot.volatileHasAttributedSpeaker,
                             emptyStateMessage: emptyStateMessage,
-                            emptyStateDetail: emptyStateDetail
+                            emptyStateDetail: emptyStateDetail,
+                            highlightedSpeaker: editingSpeaker.map { effectiveIdentityMap.canonicalID(for: $0) },
+                            onSelectSpeaker: speakerIdentityMap == nil ? nil : { speaker in
+                                let canonical = effectiveIdentityMap.canonicalID(for: speaker)
+                                if editingSpeaker.map({ effectiveIdentityMap.canonicalID(for: $0) }) == canonical {
+                                    editingSpeaker = nil
+                                } else {
+                                    editingSpeaker = canonical
+                                }
+                            }
                         )
                         .padding(.horizontal, 24)
                         .padding(.top, 18)
@@ -545,8 +682,16 @@ public struct LiveTranscriptDebugView: View {
                 }
             }
             .frame(minHeight: 0, maxHeight: .infinity)
+            .onChange(of: canonicalSpeakers) { _, speakers in
+                if let activeSpeaker = editingSpeaker {
+                    let canonical = effectiveIdentityMap.canonicalID(for: activeSpeaker)
+                    if !speakers.contains(canonical) {
+                        editingSpeaker = nil
+                    }
+                }
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(CLSPlatformColor.textBackground)
     }
 
@@ -638,8 +783,11 @@ public struct LiveTranscriptDebugView: View {
         copyToPasteboard(lines.joined(separator: "\n"))
     }
 
-    private func copyTranscript(_ snapshot: LiveTranscriptDebugSnapshot) {
-        copyToPasteboard(snapshot.formattedTranscriptText)
+    private func copyTranscript(
+        _ snapshot: LiveTranscriptDebugSnapshot,
+        identityMap: SpeakerIdentityMap = SpeakerIdentityMap()
+    ) {
+        copyToPasteboard(snapshot.formattedTranscriptText(applying: identityMap))
     }
 
     private func copyToPasteboard(_ text: String) {
@@ -832,9 +980,14 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
     /// Formatted transcript text for clipboard export: includes speaker headers and
     /// paragraph breaks when speaker diarization turns are present.
     public var formattedTranscriptText: String {
+        formattedTranscriptText(applying: SpeakerIdentityMap())
+    }
+
+    public func formattedTranscriptText(applying identityMap: SpeakerIdentityMap) -> String {
+        let turns = LiveTranscriptTurn.applying(identityMap, to: stableTurns)
         let formatted = LiveTranscriptTurn.formattedTranscript(
-            from: stableTurns,
-            volatileText: volatileLiveBubbleText
+            from: turns,
+            volatileText: volatileLiveBubbleText(applying: identityMap)
         )
         return formatted.isEmpty ? transcriptText : formatted
     }
@@ -868,6 +1021,34 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
             return volatileDisplayText
         }
         return Self.displayText(volatileText, characterLimit: Self.volatileDisplayCharacterLimit)
+    }
+
+    public func volatileLiveBubbleText(applying identityMap: SpeakerIdentityMap) -> String {
+        guard !volatileText.isEmpty else { return "" }
+        guard volatileHasAttributedSpeaker else {
+            return Self.displayText(volatileText, characterLimit: Self.volatileDisplayCharacterLimit)
+        }
+        guard !identityMap.isEmpty else {
+            return volatileDisplayText
+        }
+        var chunks: [String] = []
+        var previousCanonical: SpeakerID?
+        for segment in volatileSegments {
+            let trimmed = Self.trim(segment.text)
+            guard !trimmed.isEmpty else { continue }
+            if let speaker = segment.speaker {
+                let canonical = identityMap.canonicalID(for: speaker)
+                if previousCanonical != canonical {
+                    chunks.append("[\(identityMap.displayName(for: canonical))] \(trimmed)")
+                    previousCanonical = canonical
+                } else {
+                    chunks.append(trimmed)
+                }
+            } else {
+                chunks.append(trimmed)
+            }
+        }
+        return Self.displayText(chunks.joined(separator: " "), characterLimit: Self.volatileDisplayCharacterLimit)
     }
 
     public var liveFooterDisplayText: String? {

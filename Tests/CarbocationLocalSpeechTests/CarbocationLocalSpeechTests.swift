@@ -98,6 +98,115 @@ final class CarbocationLocalSpeechTests: XCTestCase {
         XCTAssertEqual(installed.bytesOnDisk, 612_000_000)
     }
 
+    func testSpeakerIdentityMapRenamesMergesUnmergesAndAppliesToExports() throws {
+        let speaker0 = SpeakerID(rawValue: "speaker_0")
+        let speaker1 = SpeakerID(rawValue: "speaker_1")
+        let speaker2 = SpeakerID(rawValue: "speaker_2")
+        let recovered0 = SpeakerID(rawValue: "recovery_1_speaker_0")
+
+        var map = SpeakerIdentityMap()
+        XCTAssertTrue(map.isEmpty)
+        XCTAssertEqual(map.displayName(for: speaker0), "Speaker 0")
+        XCTAssertEqual(map.displayName(for: recovered0), "Speaker 0 (recovery 1)")
+
+        map.setDisplayName("  Colin Jost  ", for: speaker0)
+        map.setDisplayName("Michael Che", for: speaker1)
+        XCTAssertEqual(map.displayName(for: speaker0), "Colin Jost")
+        XCTAssertEqual(map.displayName(for: speaker1), "Michael Che")
+
+        // Merge split and recovered IDs into speaker0 (including transitive chain compression).
+        map.merge(recovered0, into: speaker2)
+        map.merge(speaker2, into: speaker0)
+        XCTAssertEqual(map.canonicalID(for: speaker2), speaker0)
+        XCTAssertEqual(map.canonicalID(for: recovered0), speaker0)
+        XCTAssertEqual(map.displayName(for: speaker2), "Colin Jost")
+        XCTAssertEqual(map.displayName(for: recovered0), "Colin Jost")
+        XCTAssertEqual(map.mergedSourceIDs(for: speaker0), [recovered0, speaker2])
+
+        // Cycle-safe self-merge is a no-op.
+        map.merge(speaker0, into: speaker0)
+        XCTAssertEqual(map.canonicalID(for: speaker0), speaker0)
+
+        // Apply to transcript, diarization, and export source -> verify all 4 export formats.
+        let transcript = Transcript(
+            segments: [
+                TranscriptSegment(
+                    text: "Welcome to Weekend Update.",
+                    startTime: 0,
+                    endTime: 2,
+                    words: [TranscriptWord(text: "Welcome", startTime: 0, endTime: 0.5, speaker: speaker0)],
+                    speaker: speaker0
+                ),
+                TranscriptSegment(
+                    text: "I'm Michael Che.",
+                    startTime: 2,
+                    endTime: 4,
+                    speaker: speaker1
+                ),
+                TranscriptSegment(
+                    text: "And I'm Colin Jost.",
+                    startTime: 4,
+                    endTime: 6,
+                    words: [TranscriptWord(text: "And", startTime: 4, endTime: 4.3, speaker: speaker2)],
+                    speaker: speaker2
+                )
+            ],
+            duration: 6
+        )
+        let diarization = DiarizationResult(
+            turns: [
+                SpeakerTurn(speaker: speaker0, startTime: 0, endTime: 2),
+                SpeakerTurn(speaker: speaker1, startTime: 2, endTime: 4),
+                SpeakerTurn(speaker: speaker2, startTime: 4, endTime: 6)
+            ],
+            speakers: [Speaker(id: speaker0), Speaker(id: speaker1), Speaker(id: speaker2)],
+            duration: 6
+        )
+
+        let mappedSource = TranscriptExportSource(
+            transcript: transcript,
+            diarization: diarization,
+            speakers: diarization.speakers,
+            title: "Weekend Update"
+        ).applying(map)
+
+        XCTAssertEqual(mappedSource.transcript.segments[2].speaker, speaker0)
+        XCTAssertEqual(mappedSource.transcript.segments[2].words.first?.speaker, speaker0)
+        XCTAssertEqual(mappedSource.diarization?.speakers.count, 2)
+        XCTAssertEqual(mappedSource.diarization?.speakers.first { $0.id == speaker0 }?.displayName, "Colin Jost")
+
+        let markdown = try String(
+            decoding: TranscriptExporter.export(format: .markdownMinutes, source: mappedSource).data,
+            as: UTF8.self
+        )
+        let srt = try String(
+            decoding: TranscriptExporter.export(format: .srt, source: mappedSource).data,
+            as: UTF8.self
+        )
+        let vtt = try String(
+            decoding: TranscriptExporter.export(format: .webVTT, source: mappedSource).data,
+            as: UTF8.self
+        )
+        let json = try String(
+            decoding: TranscriptExporter.export(format: .json, source: mappedSource).data,
+            as: UTF8.self
+        )
+
+        for output in [markdown, srt, vtt, json] {
+            XCTAssertTrue(output.contains("Colin Jost"))
+            XCTAssertTrue(output.contains("Michael Che"))
+            XCTAssertFalse(output.contains("Speaker 2"))
+        }
+
+        // Reversible unmerge & blank-name reset.
+        map.unmerge(speaker2)
+        XCTAssertEqual(map.canonicalID(for: speaker2), speaker2)
+        XCTAssertEqual(map.displayName(for: speaker2), "Speaker 2")
+
+        map.setDisplayName("   ", for: speaker0)
+        XCTAssertEqual(map.displayName(for: speaker0), "Speaker 0")
+    }
+
     func testPipelineSelectionStorageRoundTripsTranscriptionAndDiarization() throws {
         let id = UUID()
         let selection = SpeechPipelineSelection(
