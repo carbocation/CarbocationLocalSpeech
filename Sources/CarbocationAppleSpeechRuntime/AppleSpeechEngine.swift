@@ -1673,19 +1673,32 @@ extension AppleSpeechEngine {
 
 }
 
-private struct AppleLiveResultUpdate: Sendable {
+internal struct AppleLiveResultUpdate: Sendable {
     var events: [TranscriptEvent] = []
 }
 
-@available(macOS 26.0, iOS 26.0, *)
-private actor AppleLiveResultCoordinator {
+internal actor AppleLiveResultCoordinator {
+    private struct PromotedUtteranceAnchor {
+        var utteranceStartTime: TimeInterval
+        var promotedEndTime: TimeInterval
+        var tailWordTokens: [String]
+    }
+
     private let language: SpeechLanguage
     private let backend: SpeechBackendDescriptor
     private var committed: [TranscriptSegment] = []
     private var volatile: TranscriptSegment?
     private var lastVolatileEmission = Date.distantPast
+    private var promotedAnchor: PromotedUtteranceAnchor?
+    private var previousVolatileNormalizedWords: [String] = []
 
     private let volatileEmissionInterval: TimeInterval = 0.25
+    private let minimumTrailingWordsAfterPromotion = 4
+    private let sentenceBoundaryTrailingLag: TimeInterval = 2.2
+    private let clauseBoundaryTrailingLag: TimeInterval = 3.2
+    private let unpunctuatedSpanThreshold: TimeInterval = 8.0
+    private let unpunctuatedCharacterThreshold = 240
+    private let unpunctuatedTrailingLag: TimeInterval = 3.8
 
     init(language: SpeechLanguage, backend: SpeechBackendDescriptor) {
         self.language = language
@@ -1696,14 +1709,53 @@ private actor AppleLiveResultCoordinator {
         committed
     }
 
+    func currentVolatileSegment() -> TranscriptSegment? {
+        volatile
+    }
+
     func recordResult(_ segment: TranscriptSegment, isFinal: Bool) -> AppleLiveResultUpdate {
+        let utteranceStartTime = promotedAnchor?.utteranceStartTime ?? segment.startTime
+        let segmentAfterAnchor: TranscriptSegment?
+        if let anchor = promotedAnchor,
+           abs(segment.startTime - anchor.utteranceStartTime) <= 0.45
+            || segment.startTime < anchor.promotedEndTime - 0.10 {
+            segmentAfterAnchor = Self.trimPromotedPrefix(from: segment, anchor: anchor)
+        } else {
+            if isFinal || segment.startTime >= (promotedAnchor?.promotedEndTime ?? 0) {
+                promotedAnchor = nil
+            }
+            segmentAfterAnchor = segment
+        }
+
         if isFinal {
             volatile = nil
-            _ = appendCommitted(segment)
+            previousVolatileNormalizedWords = []
+            promotedAnchor = nil
+            if let segmentAfterAnchor {
+                _ = appendCommitted(segmentAfterAnchor)
+            }
             return update(events: [.snapshot(snapshot(volatile: nil))])
         }
 
-        volatile = AppleSpeechEngine.uncommittedSegment(from: segment, after: committed)
+        guard let segmentAfterAnchor,
+              let uncommitted = AppleSpeechEngine.uncommittedSegment(
+                from: segmentAfterAnchor,
+                after: committed
+              ) else {
+            volatile = nil
+            previousVolatileNormalizedWords = []
+            return update(events: [])
+        }
+
+        if let remainingVolatile = promoteStablePrefixIfReady(
+            from: uncommitted,
+            utteranceStartTime: utteranceStartTime
+        ) {
+            volatile = remainingVolatile
+            return update(events: volatileStateEvents(force: true))
+        }
+
+        volatile = uncommitted
         return update(events: volatileStateEvents(force: false))
     }
 
@@ -1712,7 +1764,211 @@ private actor AppleLiveResultCoordinator {
             _ = appendCommitted(volatile)
             self.volatile = nil
         }
+        previousVolatileNormalizedWords = []
+        promotedAnchor = nil
         return update(events: [.snapshot(snapshot(volatile: nil))])
+    }
+
+    private func promoteStablePrefixIfReady(
+        from uncommitted: TranscriptSegment,
+        utteranceStartTime: TimeInterval
+    ) -> TranscriptSegment? {
+        let words = uncommitted.words
+        let currentNormalized = words.map { Self.normalizedWordToken($0.text) }
+        var agreedWordCount = 0
+        while agreedWordCount < previousVolatileNormalizedWords.count,
+              agreedWordCount < currentNormalized.count,
+              previousVolatileNormalizedWords[agreedWordCount] == currentNormalized[agreedWordCount] {
+            agreedWordCount += 1
+        }
+        previousVolatileNormalizedWords = currentNormalized
+
+        let maxCutExclusive = min(agreedWordCount, words.count - minimumTrailingWordsAfterPromotion)
+        guard words.count >= minimumTrailingWordsAfterPromotion + 4,
+              maxCutExclusive > 0 else {
+            return nil
+        }
+
+        let trailingEnd = max(uncommitted.endTime, words.last?.endTime ?? uncommitted.endTime)
+        let uncommittedSpan = max(0, trailingEnd - uncommitted.startTime)
+        let allowUnpunctuatedSplit = uncommittedSpan >= unpunctuatedSpanThreshold
+            || uncommitted.text.count >= unpunctuatedCharacterThreshold
+
+        var bestSentenceCut: Int?
+        var bestClauseCut: Int?
+        var bestUnpunctuatedCut: Int?
+
+        for index in 0..<maxCutExclusive {
+            let word = words[index]
+            let lag = trailingEnd - word.endTime
+            if index >= 3, lag >= sentenceBoundaryTrailingLag, Self.endsWithSentencePunctuation(word.text) {
+                bestSentenceCut = index
+            } else if index >= 5, lag >= clauseBoundaryTrailingLag, Self.endsWithClausePunctuation(word.text) {
+                bestClauseCut = index
+            }
+            if allowUnpunctuatedSplit, index >= 6, lag >= unpunctuatedTrailingLag {
+                bestUnpunctuatedCut = index
+            }
+        }
+
+        guard let chosenCut = bestSentenceCut ?? bestClauseCut ?? bestUnpunctuatedCut else {
+            return nil
+        }
+
+        let promotedWords = Array(words[0...chosenCut])
+        let remainingWords = Array(words[(chosenCut + 1)...])
+        guard let firstPromoted = promotedWords.first,
+              let lastPromoted = promotedWords.last,
+              let firstRemaining = remainingWords.first,
+              let lastRemaining = remainingWords.last else {
+            return nil
+        }
+
+        let promotedConfidences = promotedWords.compactMap(\.confidence)
+        let promotedConfidence = promotedConfidences.isEmpty
+            ? uncommitted.confidence
+            : promotedConfidences.reduce(0, +) / Double(promotedConfidences.count)
+        let promotedSegment = TranscriptSegment(
+            text: Self.joinWordTexts(promotedWords.map(\.text)),
+            startTime: firstPromoted.startTime,
+            endTime: max(firstPromoted.startTime, lastPromoted.endTime),
+            words: promotedWords,
+            speaker: uncommitted.speaker,
+            confidence: promotedConfidence
+        )
+        _ = appendCommitted(promotedSegment)
+
+        let tailTokens = promotedWords
+            .map { Self.normalizedWordToken($0.text) }
+            .filter { !$0.isEmpty }
+        promotedAnchor = PromotedUtteranceAnchor(
+            utteranceStartTime: utteranceStartTime,
+            promotedEndTime: promotedSegment.endTime,
+            tailWordTokens: Array(tailTokens.suffix(8))
+        )
+
+        let remainingConfidences = remainingWords.compactMap(\.confidence)
+        let remainingConfidence = remainingConfidences.isEmpty
+            ? uncommitted.confidence
+            : remainingConfidences.reduce(0, +) / Double(remainingConfidences.count)
+        previousVolatileNormalizedWords = remainingWords.map { Self.normalizedWordToken($0.text) }
+        return TranscriptSegment(
+            id: uncommitted.id,
+            text: Self.joinWordTexts(remainingWords.map(\.text)),
+            startTime: firstRemaining.startTime,
+            endTime: max(firstRemaining.startTime, max(uncommitted.endTime, lastRemaining.endTime)),
+            words: remainingWords,
+            speaker: uncommitted.speaker,
+            confidence: remainingConfidence
+        )
+    }
+
+    private static func trimPromotedPrefix(
+        from segment: TranscriptSegment,
+        anchor: PromotedUtteranceAnchor
+    ) -> TranscriptSegment? {
+        let words = segment.words
+        guard !words.isEmpty else {
+            return segment
+        }
+
+        let normalized = words.map { normalizedWordToken($0.text) }
+        var cutAfterIndex: Int?
+
+        if anchor.tailWordTokens.count >= 2 {
+            let maxLength = min(anchor.tailWordTokens.count, normalized.count)
+            var bestMatch: (endIndex: Int, length: Int, timeDelta: TimeInterval)?
+            for length in stride(from: maxLength, through: 2, by: -1) {
+                let needle = Array(anchor.tailWordTokens.suffix(length))
+                for startIndex in 0...(normalized.count - length) {
+                    let endIndex = startIndex + length - 1
+                    let timeDelta = abs(words[endIndex].endTime - anchor.promotedEndTime)
+                    guard timeDelta <= 2.5 else { continue }
+                    if Array(normalized[startIndex...endIndex]) == needle {
+                        if let currentBest = bestMatch {
+                            if length > currentBest.length
+                                || (length == currentBest.length && timeDelta < currentBest.timeDelta) {
+                                bestMatch = (endIndex, length, timeDelta)
+                            }
+                        } else {
+                            bestMatch = (endIndex, length, timeDelta)
+                        }
+                    }
+                }
+                if bestMatch != nil {
+                    break
+                }
+            }
+            cutAfterIndex = bestMatch?.endIndex
+        }
+
+        let remainingWords: [TranscriptWord]
+        if let cutAfterIndex {
+            let nextIndex = cutAfterIndex + 1
+            remainingWords = nextIndex < words.count ? Array(words[nextIndex...]) : []
+        } else {
+            remainingWords = words.filter { word in
+                word.endTime > anchor.promotedEndTime + 0.05
+                    && word.startTime >= anchor.promotedEndTime - 0.08
+            }
+        }
+
+        guard let first = remainingWords.first,
+              let last = remainingWords.last else {
+            return nil
+        }
+
+        let text = joinWordTexts(remainingWords.map(\.text))
+        guard !text.isEmpty else { return nil }
+
+        let confidences = remainingWords.compactMap(\.confidence)
+        let averageConfidence = confidences.isEmpty
+            ? segment.confidence
+            : confidences.reduce(0, +) / Double(confidences.count)
+
+        return TranscriptSegment(
+            id: segment.id,
+            text: text,
+            startTime: first.startTime,
+            endTime: max(first.startTime, max(segment.endTime, last.endTime)),
+            words: remainingWords,
+            speaker: segment.speaker,
+            confidence: averageConfidence
+        )
+    }
+
+    private static func normalizedWordToken(_ text: String) -> String {
+        String(text.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "'" })
+    }
+
+    private static func endsWithSentencePunctuation(_ text: String) -> Bool {
+        guard let last = text.trimmingCharacters(in: .whitespacesAndNewlines).last else {
+            return false
+        }
+        return last == "." || last == "?" || last == "!" || last == "…"
+    }
+
+    private static func endsWithClausePunctuation(_ text: String) -> Bool {
+        guard let last = text.trimmingCharacters(in: .whitespacesAndNewlines).last else {
+            return false
+        }
+        return last == "," || last == ";" || last == ":"
+    }
+
+    private static func joinWordTexts(_ texts: [String]) -> String {
+        var result = ""
+        for raw in texts {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if result.isEmpty {
+                result = trimmed
+            } else if AppleSpeechEngine.isAttachingPunctuation(trimmed) {
+                result += trimmed
+            } else {
+                result += " " + trimmed
+            }
+        }
+        return result
     }
 
     private func volatileStateEvents(force: Bool) -> [TranscriptEvent] {

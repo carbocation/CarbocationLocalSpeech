@@ -774,4 +774,18 @@ final class CarbocationLocalSpeechUITests: XCTestCase {
         XCTAssertEqual(incremental.stableTurns.last?.speaker, speaker1)
         XCTAssertEqual(incremental.stableTurns.last?.text, "Hello back.")
     }
+
+    func testLiveTranscriptDebugSnapshotTruncatesLongVolatileTextAtWordBoundaries() {
+        let repeated = Array(repeating: "hacking", count: 120).joined(separator: " ")
+        let snapshot = LiveTranscriptDebugSnapshot(events: [
+            .snapshot(StreamingTranscriptSnapshot(
+                stable: Transcript(),
+                volatile: Transcript(segments: [
+                    TranscriptSegment(text: repeated, startTime: 0, endTime: 30)
+                ])
+            ))
+        ])
+
+        XCTAssertTrue(snapshot.volatileLiveBubbleText.hasPrefix("... hacking "))
+    }
 }

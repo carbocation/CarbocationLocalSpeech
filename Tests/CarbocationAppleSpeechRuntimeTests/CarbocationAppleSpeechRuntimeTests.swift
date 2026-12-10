@@ -378,5 +378,117 @@ final class CarbocationAppleSpeechRuntimeTests: XCTestCase {
         XCTAssertTrue(segmentWithoutWords.words.isEmpty)
         XCTAssertEqual(segmentWithoutWords.confidence ?? 0, 0.90, accuracy: 0.001)
     }
+
+    func testAppleLiveResultCoordinatorPromotesStablePrefixDuringFastSpeechWithoutDuplicatingRevisedFinal() async {
+        let coordinator = AppleLiveResultCoordinator(
+            language: SpeechLanguage(code: "en"),
+            backend: SpeechBackendDescriptor(kind: .appleSpeech, displayName: "Apple Speech")
+        )
+
+        func makeSegment(words texts: [String], start: TimeInterval, step: TimeInterval = 0.45) -> TranscriptSegment {
+            let wordTimings: [TranscriptWord] = texts.enumerated().map { index, word in
+                let wordStart = start + Double(index) * step
+                return TranscriptWord(text: word, startTime: wordStart, endTime: wordStart + step * 0.85)
+            }
+            return TranscriptSegment(
+                text: texts.joined(separator: " "),
+                startTime: start,
+                endTime: wordTimings.last?.endTime ?? start,
+                words: wordTimings
+            )
+        }
+
+        let sentence1 = ["The", "second", "group", "of", "agents", "tried", "to", "replace", "the", "task."]
+        let sentence2 = ["There", "is", "serious", "evidence", "they", "made", "real", "progress", "there."]
+        let tail = ["And", "then", "they", "checked", "the", "score."]
+
+        // Update 1: sentence 1 + start of sentence 2 (establishes initial volatile prefix).
+        _ = await coordinator.recordResult(
+            makeSegment(words: sentence1 + Array(sentence2.prefix(6)), start: 120.0),
+            isFinal: false
+        )
+        let afterFirst = await coordinator.committedSegments()
+        XCTAssertTrue(afterFirst.isEmpty)
+
+        // Update 2: sentence 1 is now unchanged across updates and > 2.2s behind the live frontier -> commits!
+        let secondUpdate = await coordinator.recordResult(
+            makeSegment(words: sentence1 + sentence2, start: 120.0),
+            isFinal: false
+        )
+        let afterSecond = await coordinator.committedSegments()
+        XCTAssertEqual(afterSecond.count, 1)
+        XCTAssertEqual(afterSecond[0].text, sentence1.joined(separator: " "))
+        XCTAssertFalse(secondUpdate.events.isEmpty)
+
+        let remainingVolatile = await coordinator.currentVolatileSegment()
+        XCTAssertEqual(remainingVolatile?.text, sentence2.joined(separator: " "))
+
+        // Final update arrives much later with an earlier word revised ("tried" -> "try") in sentence 1:
+        // boundary anchor must still cut cleanly after sentence 1 with zero duplication!
+        var revisedSentence1 = sentence1
+        revisedSentence1[5] = "try"
+        _ = await coordinator.recordResult(
+            makeSegment(words: revisedSentence1 + sentence2 + tail, start: 120.0),
+            isFinal: true
+        )
+        let finalCommitted = await coordinator.committedSegments()
+        XCTAssertEqual(finalCommitted.count, 2)
+        XCTAssertEqual(finalCommitted[0].text, sentence1.joined(separator: " "))
+        XCTAssertEqual(finalCommitted[1].text, (sentence2 + tail).joined(separator: " "))
+        let finalVolatile = await coordinator.currentVolatileSegment()
+        XCTAssertNil(finalVolatile)
+    }
+
+    func testAppleLiveResultCoordinatorFoldsStandalonePunctuationAndDeduplicatesLeadingQuestionMark() async {
+        let coordinator = AppleLiveResultCoordinator(
+            language: SpeechLanguage(code: "en"),
+            backend: SpeechBackendDescriptor(kind: .appleSpeech, displayName: "Apple Speech")
+        )
+
+        _ = await coordinator.recordResult(
+            TranscriptSegment(
+                text: "with this transcription",
+                startTime: 20.0,
+                endTime: 22.0,
+                words: [
+                    TranscriptWord(text: "with", startTime: 20.0, endTime: 20.5),
+                    TranscriptWord(text: "this", startTime: 20.5, endTime: 21.0),
+                    TranscriptWord(text: "transcription", startTime: 21.0, endTime: 22.0)
+                ]
+            ),
+            isFinal: true
+        )
+        _ = await coordinator.recordResult(
+            TranscriptSegment(text: "?", startTime: 22.0, endTime: 22.0),
+            isFinal: true
+        )
+        _ = await coordinator.recordResult(
+            TranscriptSegment(text: "?", startTime: 22.1, endTime: 22.1),
+            isFinal: true
+        )
+        _ = await coordinator.recordResult(
+            TranscriptSegment(
+                text: "? Wow this is great",
+                startTime: 22.1,
+                endTime: 23.5,
+                words: [
+                    TranscriptWord(text: "?", startTime: 22.1, endTime: 22.1),
+                    TranscriptWord(text: "Wow", startTime: 22.2, endTime: 22.6),
+                    TranscriptWord(text: "this", startTime: 22.6, endTime: 22.9),
+                    TranscriptWord(text: "is", startTime: 22.9, endTime: 23.1),
+                    TranscriptWord(text: "great", startTime: 23.1, endTime: 23.5)
+                ]
+            ),
+            isFinal: false
+        )
+
+        let committed = await coordinator.committedSegments()
+        XCTAssertEqual(committed.count, 1)
+        XCTAssertEqual(committed[0].text, "with this transcription?")
+        XCTAssertEqual(committed[0].words.last?.text, "transcription?")
+
+        let volatile = await coordinator.currentVolatileSegment()
+        XCTAssertEqual(volatile?.text, "Wow this is great")
+    }
 #endif
 }

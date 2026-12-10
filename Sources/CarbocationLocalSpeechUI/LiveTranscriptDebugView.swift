@@ -517,22 +517,31 @@ public struct LiveTranscriptDebugView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    SpeakerTranscriptTurnsView(
-                        turns: snapshot.stableTurns,
-                        volatileText: snapshot.volatileLiveBubbleText,
-                        volatileHasAttributedSpeaker: snapshot.volatileHasAttributedSpeaker,
-                        emptyStateMessage: emptyStateMessage,
-                        emptyStateDetail: emptyStateDetail
-                    )
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 18)
+                    VStack(alignment: .leading, spacing: 0) {
+                        SpeakerTranscriptTurnsView(
+                            turns: snapshot.stableTurns,
+                            volatileText: snapshot.volatileLiveBubbleText,
+                            volatileHasAttributedSpeaker: snapshot.volatileHasAttributedSpeaker,
+                            emptyStateMessage: emptyStateMessage,
+                            emptyStateDetail: emptyStateDetail
+                        )
+                        .padding(.horizontal, 24)
+                        .padding(.top, 18)
+                        .padding(.bottom, 12)
 
-                    Color.clear
-                        .frame(height: 1)
-                        .id("transcript-bottom-anchor")
+                        Color.clear
+                            .frame(height: 16)
+                            .id("transcript-bottom-anchor")
+                    }
+                    .modifier(TranscriptContentHeightObserver(enabled: snapshot.hasTranscriptText) {
+                        proxy.scrollTo("transcript-bottom-anchor", anchor: .bottom)
+                    })
                 }
                 .onChange(of: scrollToken) {
                     proxy.scrollTo("transcript-bottom-anchor", anchor: .bottom)
+                    DispatchQueue.main.async {
+                        proxy.scrollTo("transcript-bottom-anchor", anchor: .bottom)
+                    }
                 }
             }
             .frame(minHeight: 0, maxHeight: .infinity)
@@ -677,6 +686,24 @@ public struct LiveTranscriptDebugView: View {
 
     private static func format(_ value: Double) -> String {
         String(format: "%.2f", value)
+    }
+}
+
+private struct TranscriptContentHeightObserver: ViewModifier {
+    var enabled: Bool
+    var onHeightChanged: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, iOS 18.0, *) {
+            content.onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { oldHeight, newHeight in
+                guard enabled, abs(newHeight - oldHeight) > 0.5 else { return }
+                onHeightChanged()
+            }
+        } else {
+            content
+        }
     }
 }
 
@@ -1179,7 +1206,27 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
             return text
         }
 
-        return "... " + text.suffix(characterLimit).trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = text.suffix(characterLimit)
+        let slicedMidWord: Bool
+        if suffix.startIndex > text.startIndex {
+            let previousIndex = text.index(before: suffix.startIndex)
+            slicedMidWord = !text[previousIndex].isWhitespace
+        } else {
+            slicedMidWord = false
+        }
+
+        let wordAligned: Substring
+        if slicedMidWord, let firstWhitespace = suffix.firstIndex(where: \.isWhitespace) {
+            wordAligned = suffix[firstWhitespace...]
+        } else {
+            wordAligned = suffix
+        }
+
+        let trimmed = wordAligned.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return "... " + suffix.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return "... " + trimmed
     }
 
     private static func displayText(
