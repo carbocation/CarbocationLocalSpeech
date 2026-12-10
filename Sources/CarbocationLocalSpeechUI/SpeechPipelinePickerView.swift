@@ -184,6 +184,8 @@ public struct SpeechPipelinePickerView: View {
                 onDeleteProviderModel: onDeleteProviderModel,
                 onRefreshProviderModels: onRefreshProviderModels
             )
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+            .layoutPriority(1)
             Divider()
             diarizationSection
             if showsConfirmationFooter {
@@ -191,6 +193,8 @@ public struct SpeechPipelinePickerView: View {
                 footer
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
+        .clipped()
         .onAppear {
             normalizePipelineStorage()
         }
@@ -218,27 +222,44 @@ public struct SpeechPipelinePickerView: View {
     private var diarizationSection: some View {
         Group {
             if collapsesDiarizationDefaults {
-                DisclosureGroup(isExpanded: $isDiarizationExpanded) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        diarizationPickers
-                    }
-                    .padding(.top, 8)
-                } label: {
-                    HStack(spacing: 6) {
-                        Label("Diarization Models", systemImage: "person.2.wave.2")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer(minLength: 4)
-                        if !isDiarizationExpanded {
-                            Text(compactDiarizationSummary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                VStack(alignment: .leading, spacing: 0) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            isDiarizationExpanded.toggle()
                         }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: isDiarizationExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 10)
+                            Label("Diarization Models", systemImage: "person.2.wave.2")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer(minLength: 4)
+                            if !isDiarizationExpanded {
+                                Text(compactDiarizationSummary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if isDiarizationExpanded {
+                        VStack(alignment: .leading, spacing: 10) {
+                            diarizationPickers
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Diarization Defaults")
@@ -247,6 +268,7 @@ public struct SpeechPipelinePickerView: View {
                     diarizationPickers
                 }
                 .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -306,11 +328,11 @@ public struct SpeechPipelinePickerView: View {
         selection: Binding<String>,
         options: [DiarizationModelOption]
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
+            if collapsesDiarizationDefaults {
                 Text(title)
                     .font(.caption.weight(.semibold))
-                    .frame(width: 112, alignment: .leading)
+                    .foregroundStyle(.secondary)
 
                 Picker(title, selection: selection) {
                     ForEach(options) { option in
@@ -318,12 +340,27 @@ public struct SpeechPipelinePickerView: View {
                     }
                 }
                 .labelsHidden()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(spacing: 10) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 112, alignment: .leading)
+
+                    Picker(title, selection: selection) {
+                        ForEach(options) { option in
+                            Text(option.displayName).tag(option.selection.storageValue)
+                        }
+                    }
+                    .labelsHidden()
+                }
             }
 
             if let option = options.first(where: { $0.selection.storageValue == selection.wrappedValue }) {
                 Label(option.subtitle, systemImage: option.systemImageName)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

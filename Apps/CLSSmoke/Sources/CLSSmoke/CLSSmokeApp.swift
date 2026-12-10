@@ -456,48 +456,54 @@ private struct CLSSmokeRootView: View {
     }
 
     private var speechProvidersSidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Text("Models")
-                    .font(.headline)
-                Spacer(minLength: 4)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-
-            Divider()
-
-            SpeechPipelinePickerView(
-                library: library,
-                selectionStorageValue: $selectionStorageValue,
-                title: "Speech Pipeline",
-                confirmTitle: confirmTitle,
-                confirmDisabled: isConfirmDisabled,
-                showsHeader: false,
-                showsConfirmationFooter: false,
-                collapsesDiarizationDefaults: true,
-                systemOptions: systemOptions,
-                activeProviderInstall: effectiveSidebarProviderInstall,
-                fluidAudioModelsDirectory: LocalSpeechEngine.fluidAudioModelsDirectory(),
-                onSelectionConfirmed: { selection in
-                    startListening(with: selection)
-                },
-                onLibraryChanged: { snapshot in
-                    librarySnapshot = snapshot
-                },
-                onInstallProviderModel: { option in
-                    startSidebarFluidAudioInstall(for: option)
-                },
-                onCancelProviderModelInstall: { option in
-                    cancelProviderInstall(for: option)
-                },
-                onDeleteProviderModel: { option in
-                    try await deleteFluidAudioProviderModel(option)
-                },
-                onRefreshProviderModels: {
-                    await refreshProviderOptions()
+        GeometryReader { proxy in
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("Models")
+                        .font(.headline)
+                    Spacer(minLength: 4)
                 }
-            )
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                Divider()
+
+                SpeechPipelinePickerView(
+                    library: library,
+                    selectionStorageValue: $selectionStorageValue,
+                    title: "Speech Pipeline",
+                    confirmTitle: confirmTitle,
+                    confirmDisabled: isConfirmDisabled,
+                    showsHeader: false,
+                    showsConfirmationFooter: false,
+                    collapsesDiarizationDefaults: true,
+                    systemOptions: systemOptions,
+                    activeProviderInstall: effectiveSidebarProviderInstall,
+                    fluidAudioModelsDirectory: LocalSpeechEngine.fluidAudioModelsDirectory(),
+                    onSelectionConfirmed: { selection in
+                        startListening(with: selection)
+                    },
+                    onLibraryChanged: { snapshot in
+                        librarySnapshot = snapshot
+                    },
+                    onInstallProviderModel: { option in
+                        startSidebarFluidAudioInstall(for: option)
+                    },
+                    onCancelProviderModelInstall: { option in
+                        cancelProviderInstall(for: option)
+                    },
+                    onDeleteProviderModel: { option in
+                        try await deleteFluidAudioProviderModel(option)
+                    },
+                    onRefreshProviderModels: {
+                        await refreshProviderOptions()
+                    }
+                )
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                .layoutPriority(1)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+            .clipped()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

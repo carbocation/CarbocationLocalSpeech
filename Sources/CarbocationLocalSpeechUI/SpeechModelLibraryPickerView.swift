@@ -182,11 +182,14 @@ public struct SpeechModelLibraryPickerView: View {
                 }
                 .padding(20)
             }
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+            .layoutPriority(1)
             if showsConfirmationFooter {
                 Divider()
                 footer
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
         .task {
             await refresh()
         }
