@@ -515,7 +515,10 @@ import Foundation
                     await queue.enqueueFlushPending(time: silenceFlushTime)
                 }
                 if let committedEndTime = await committedFrontier.endTime(),
-                   let trimmedDuration = window.trimCommittedAudio(before: committedEndTime) {
+                   let trimmedDuration = window.trimCommittedAudio(
+                       before: committedEndTime,
+                       contextPadding: 1.5
+                   ) {
                     continuation.yield(.diagnostic(TranscriptionDiagnostic(
                         source: "streaming.pipeline",
                         message: "buffer_trim=\(trimmedDuration.formattedStreamingDebug)s",
@@ -1216,11 +1219,20 @@ import Foundation
         committedSegments: inout [TranscriptSegment],
         continuation: AsyncThrowingStream<TranscriptEvent, Error>.Continuation
     ) {
-        guard let segment = contextualSegment(
+        guard var segment = contextualSegment(
             from: words,
             includeWords: options.transcription.timestampMode == .words
         ) else {
             return
+        }
+
+        // Keep committed segment start times monotonic so downstream timestamp
+        // sorting (e.g. speaker attribution merges) can never retroactively reorder
+        // a newly committed segment ahead of an already-committed one.
+        if let previousStartTime = committedSegments.last?.startTime,
+           segment.startTime < previousStartTime {
+            segment.startTime = previousStartTime
+            segment.endTime = max(segment.startTime, segment.endTime)
         }
 
         committedSegments.append(segment)
@@ -1787,7 +1799,8 @@ import Foundation
             let text = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !isWhisperSpecialTokenText(text) else { return nil }
             let units = alignmentUnits(in: text)
-            guard !text.isEmpty, !units.isEmpty, word.endTime >= word.startTime else {
+            let compactKey = compactAlphanumericKey(in: text)
+            guard !text.isEmpty, !units.isEmpty, !compactKey.isEmpty, word.endTime >= word.startTime else {
                 return nil
             }
             return ContextualAlignedWord(
@@ -1797,9 +1810,19 @@ import Foundation
                     endTime: word.endTime,
                     confidence: word.confidence
                 ),
-                normalizedUnits: units
+                normalizedUnits: units,
+                compactKey: compactKey
             )
         }
+    }
+
+    private static func compactAlphanumericKey(in text: String) -> String {
+        var result = ""
+        result.reserveCapacity(text.count)
+        for character in text.lowercased() where character.isLetter || character.isNumber {
+            result.append(character)
+        }
+        return result
     }
 
     private static func contextualWordUnits(from words: [ContextualAlignedWord]) -> [ContextualWordUnit] {
@@ -1997,12 +2020,12 @@ import Foundation
                 )
             }
 
-            let confirmedWordCount = Self.commonPrefixWordCount(in: [
+            let matched = Self.matchingPrefixWordCounts(
                 previousUnconfirmedWords,
                 candidateWords
-            ])
-            let committedWords = Array(candidateWords.prefix(confirmedWordCount))
-            let remainingPreviousWords = Array(previousUnconfirmedWords.dropFirst(confirmedWordCount))
+            )
+            let committedWords = Array(candidateWords.prefix(matched.right))
+            let remainingPreviousWords = Array(previousUnconfirmedWords.dropFirst(matched.left))
             recordCommittedWords(committedWords)
             previousUnconfirmedWords = remainingPreviousWords
             hypotheses = remainingPreviousWords.isEmpty ? [] : [remainingPreviousWords]
@@ -2028,15 +2051,63 @@ import Foundation
                 timeDroppedCount = 0
             }
 
-            let committedPrefixWordCount = committedPrefixOverlapWordCount(in: timeFilteredWords)
-            guard committedPrefixWordCount > 0 else {
-                return (timeFilteredWords, timeDroppedCount)
+            var remaining = timeFilteredWords
+            var totalDropped = timeDroppedCount
+
+            let committedPrefixWordCount = committedPrefixOverlapWordCount(in: remaining)
+            if committedPrefixWordCount > 0 {
+                remaining.removeFirst(committedPrefixWordCount)
+                totalDropped += committedPrefixWordCount
             }
 
-            return (
-                Array(timeFilteredWords.dropFirst(committedPrefixWordCount)),
-                timeDroppedCount + committedPrefixWordCount
-            )
+            // Guard against revised boundary words ("chap." -> "champ.", "H20" -> "H-20")
+            // whose audio interval predominantly sits inside the already-committed region.
+            var temporalOverlapDropped = 0
+            while let first = remaining.first, overlapsCommittedFrontier(first) {
+                remaining.removeFirst()
+                temporalOverlapDropped += 1
+            }
+            totalDropped += temporalOverlapDropped
+
+            if temporalOverlapDropped > 0 {
+                let postTemporalOverlapCount = committedPrefixOverlapWordCount(in: remaining)
+                if postTemporalOverlapCount > 0 {
+                    remaining.removeFirst(postTemporalOverlapCount)
+                    totalDropped += postTemporalOverlapCount
+                }
+            }
+
+            return (remaining, totalDropped)
+        }
+
+        private func overlapsCommittedFrontier(_ word: ContextualAlignedWord) -> Bool {
+            guard let lastCommittedEndTime else { return false }
+            // Never drop a word that already appeared in `previousUnconfirmedWords`:
+            // it is carrying forward across a window shift rather than re-transcribing
+            // an already-committed word.
+            if previousUnconfirmedWords.contains(where: { Self.wordsAreEquivalent($0, word) }) {
+                return false
+            }
+            let wordStart = word.startTime
+            let wordEnd = max(wordStart, word.endTime)
+            guard wordStart < lastCommittedEndTime - 0.04 else { return false }
+
+            let midpoint = (wordStart + wordEnd) * 0.5
+            if midpoint <= lastCommittedEndTime - 0.02 {
+                return true
+            }
+
+            let wordDuration = wordEnd - wordStart
+            guard wordDuration > 0 else { return false }
+            for committed in committedWordsInBuffer.suffix(8) {
+                let committedStart = committed.startTime
+                let committedEnd = max(committedStart, committed.endTime)
+                let overlap = min(wordEnd, committedEnd) - max(wordStart, committedStart)
+                if overlap > 0, overlap / wordDuration >= 0.55 {
+                    return true
+                }
+            }
+            return false
         }
 
         private func committedPrefixOverlapWordCount(in candidateWords: [ContextualAlignedWord]) -> Int {
@@ -2071,24 +2142,18 @@ import Foundation
         private static func commonPrefixWordCount(in hypotheses: [[ContextualAlignedWord]]) -> Int {
             let nonEmptyHypotheses = hypotheses.filter { !$0.isEmpty }
             guard nonEmptyHypotheses.count == hypotheses.count,
+                  hypotheses.count >= 2,
                   let latest = hypotheses.last,
                   !latest.isEmpty else {
                 return 0
             }
 
-            let flattened = hypotheses.map { flattenedUnits(from: $0) }
-            guard let latestFlattened = flattened.last else { return 0 }
-            let maximumUnitCount = flattened.map(\.count).min() ?? 0
-            guard maximumUnitCount > 0 else { return 0 }
-
-            var bestWordCount = 0
-            for unitIndex in 0..<maximumUnitCount {
-                let unit = latestFlattened[unitIndex].value
-                guard flattened.allSatisfy({ SpeechChunkStreamingPipeline.tokensAreEquivalent($0[unitIndex].value, unit) }) else {
-                    break
-                }
-                if flattened.allSatisfy({ $0[unitIndex].isWordEnd }) {
-                    bestWordCount = latestFlattened[unitIndex].wordIndex + 1
+            var bestWordCount = latest.count
+            for earlier in hypotheses.dropLast() {
+                let matched = matchingPrefixWordCounts(earlier, latest)
+                bestWordCount = min(bestWordCount, matched.right)
+                if bestWordCount == 0 {
+                    return 0
                 }
             }
             return bestWordCount
@@ -2098,27 +2163,73 @@ import Foundation
             _ lhs: [ContextualAlignedWord],
             _ rhs: [ContextualAlignedWord]
         ) -> (left: Int, right: Int) {
-            let leftUnits = flattenedUnits(from: lhs)
-            let rightUnits = flattenedUnits(from: rhs)
-            let maximumUnitCount = min(leftUnits.count, rightUnits.count)
-            guard maximumUnitCount > 0 else { return (0, 0) }
+            var leftIndex = 0
+            var rightIndex = 0
+            let maximumCompoundSpan = 3
 
-            var best = (left: 0, right: 0)
-            for unitIndex in 0..<maximumUnitCount {
-                guard SpeechChunkStreamingPipeline.tokensAreEquivalent(
-                    leftUnits[unitIndex].value,
-                    rightUnits[unitIndex].value
-                ) else {
-                    break
+            while leftIndex < lhs.count, rightIndex < rhs.count {
+                if wordsAreEquivalent(lhs[leftIndex], rhs[rightIndex]) {
+                    leftIndex += 1
+                    rightIndex += 1
+                    continue
                 }
-                if leftUnits[unitIndex].isWordEnd, rightUnits[unitIndex].isWordEnd {
-                    best = (
-                        left: leftUnits[unitIndex].wordIndex + 1,
-                        right: rightUnits[unitIndex].wordIndex + 1
-                    )
+
+                // Match one fused word against 2–3 split words (e.g. "almost800" <-> ["almost", "$800"],
+                // "H20" <-> ["H", "20"], "backend" <-> ["back", "end"], "non-US" <-> ["non", "U.S."]).
+                let maxRightSpan = min(maximumCompoundSpan, rhs.count - rightIndex)
+                var matchedCompound = false
+                if maxRightSpan >= 2 {
+                    var combinedRight = rhs[rightIndex].compactKey
+                    for span in 2...maxRightSpan {
+                        combinedRight += rhs[rightIndex + span - 1].compactKey
+                        if SpeechChunkStreamingPipeline.tokensAreEquivalent(lhs[leftIndex].compactKey, combinedRight) {
+                            leftIndex += 1
+                            rightIndex += span
+                            matchedCompound = true
+                            break
+                        }
+                    }
                 }
+                if matchedCompound {
+                    continue
+                }
+
+                let maxLeftSpan = min(maximumCompoundSpan, lhs.count - leftIndex)
+                if maxLeftSpan >= 2 {
+                    var combinedLeft = lhs[leftIndex].compactKey
+                    for span in 2...maxLeftSpan {
+                        combinedLeft += lhs[leftIndex + span - 1].compactKey
+                        if SpeechChunkStreamingPipeline.tokensAreEquivalent(combinedLeft, rhs[rightIndex].compactKey) {
+                            leftIndex += span
+                            rightIndex += 1
+                            matchedCompound = true
+                            break
+                        }
+                    }
+                }
+                if matchedCompound {
+                    continue
+                }
+
+                break
             }
-            return best
+
+            return (leftIndex, rightIndex)
+        }
+
+        private static func wordsAreEquivalent(
+            _ lhs: ContextualAlignedWord,
+            _ rhs: ContextualAlignedWord
+        ) -> Bool {
+            if SpeechChunkStreamingPipeline.tokensAreEquivalent(lhs.compactKey, rhs.compactKey) {
+                return true
+            }
+            guard lhs.normalizedUnits.count == rhs.normalizedUnits.count else {
+                return false
+            }
+            return zip(lhs.normalizedUnits, rhs.normalizedUnits).allSatisfy {
+                SpeechChunkStreamingPipeline.tokensAreEquivalent($0.0, $0.1)
+            }
         }
 
         private static func expiredPrefixBeforeWindowShift(
@@ -2195,10 +2306,6 @@ import Foundation
             }
 
             return nil
-        }
-
-        private static func flattenedUnits(from words: [ContextualAlignedWord]) -> [ContextualWordUnit] {
-            SpeechChunkStreamingPipeline.contextualWordUnits(from: words)
         }
     }
 
@@ -2737,7 +2844,50 @@ import Foundation
             appendToken(from: start, to: text.endIndex, in: text, tokens: &tokens)
         }
 
-        return tokens
+        return collapseDottedInitialisms(tokens, in: text)
+    }
+
+    private static func collapseDottedInitialisms(
+        _ rawTokens: [TranscriptTextToken],
+        in text: String
+    ) -> [TranscriptTextToken] {
+        guard rawTokens.count >= 2 else { return rawTokens }
+        var merged: [TranscriptTextToken] = []
+        merged.reserveCapacity(rawTokens.count)
+
+        var index = 0
+        while index < rawTokens.count {
+            let current = rawTokens[index]
+            if current.normalized.count == 1,
+               current.normalized.first?.isLetter == true {
+                var endIndex = index
+                var combined = current.normalized
+                while endIndex + 1 < rawTokens.count {
+                    let next = rawTokens[endIndex + 1]
+                    let separator = text[rawTokens[endIndex].range.upperBound..<next.range.lowerBound]
+                    if separator == ".",
+                       next.normalized.count == 1,
+                       next.normalized.first?.isLetter == true {
+                        combined += next.normalized
+                        endIndex += 1
+                    } else {
+                        break
+                    }
+                }
+                if endIndex > index {
+                    merged.append(TranscriptTextToken(
+                        normalized: combined,
+                        range: current.range.lowerBound..<rawTokens[endIndex].range.upperBound
+                    ))
+                    index = endIndex + 1
+                    continue
+                }
+            }
+
+            merged.append(current)
+            index += 1
+        }
+        return merged
     }
 
     private static func appendToken(
@@ -2866,6 +3016,7 @@ private struct StaleReplayAnalysis {
 private struct ContextualAlignedWord: Sendable {
     var word: SpeechChunkStreamingPipeline.StreamingAlignmentWord
     var normalizedUnits: [String]
+    var compactKey: String
 
     var text: String {
         word.text

@@ -477,6 +477,43 @@ final class CarbocationDiarizationRuntimeTests: XCTestCase {
         }
     }
 
+    func testStreamingDiarizerPadsSilenceAcrossTimestampGapToPreserveClockAlignment() async throws {
+        let testDiarizer = TestFluidStreamingDiarizer()
+        let diarizer = FluidAudioStreamingSpeakerDiarizer(sortformerDiarizer: testDiarizer)
+
+        let audio = AsyncThrowingStream<AudioChunk, Error> { continuation in
+            continuation.yield(AudioChunk(
+                samples: Array(repeating: 0.1, count: 1_600),
+                sampleRate: 16_000,
+                channelCount: 1,
+                startTime: 0.0,
+                duration: 0.1
+            ))
+            // Simulate a 1.5s capture gap without a recoveryEvent (0.1s -> 1.6s).
+            continuation.yield(AudioChunk(
+                samples: Array(repeating: 0.2, count: 1_600),
+                sampleRate: 16_000,
+                channelCount: 1,
+                startTime: 1.6,
+                duration: 0.1
+            ))
+            continuation.finish()
+        }
+
+        let stream = diarizer.stream(
+            audio: audio,
+            options: StreamingDiarizationOptions(
+                options: DiarizationOptions(minimumTurnDuration: 0),
+                backend: .sortformer
+            )
+        )
+        for try await _ in stream {}
+
+        // 0.1s chunk + 1.5s zero-padded silence + 0.1s chunk = 1.7s (27,200 samples @ 16 kHz).
+        XCTAssertEqual(testDiarizer.totalSamplesAdded, 27_200)
+        XCTAssertEqual(testDiarizer.zeroOnlyCallSampleCount, 24_000)
+    }
+
     func testLiveFluidAudioDiarization() async throws {
         guard ProcessInfo.processInfo.environment["RUN_HEAVY_DIARIZATION_TESTS"] == "1" else {
             throw XCTSkip("Skipping heavy diarization tests. Set RUN_HEAVY_DIARIZATION_TESTS=1 to enable.")
@@ -608,6 +645,8 @@ private final class TestFluidStreamingDiarizer: Diarizer {
     var modelFrameHz: Double? { 10 }
     var numSpeakers: Int? { 4 }
     private(set) var cleanupCount = 0
+    private(set) var totalSamplesAdded = 0
+    private(set) var zeroOnlyCallSampleCount = 0
     private(set) var timeline = DiarizerTimeline(config: .sortformerDefault)
 
     private let processedExpectation: XCTestExpectation?
@@ -617,7 +656,10 @@ private final class TestFluidStreamingDiarizer: Diarizer {
     }
 
     func addAudio<C: Collection>(_ samples: C, sourceSampleRate: Double?) throws where C.Element == Float {
-        _ = samples
+        totalSamplesAdded += samples.count
+        if samples.allSatisfy({ $0 == 0 }) {
+            zeroOnlyCallSampleCount += samples.count
+        }
         _ = sourceSampleRate
     }
 

@@ -1993,6 +1993,35 @@ final class CarbocationLocalSpeechTests: XCTestCase {
         XCTAssertEqual(final.audio.duration, 2.5, accuracy: 0.001)
     }
 
+    func testSpeechContextualRollingWindowScalesTrimActivationForShortBuffer() throws {
+        var window = SpeechContextualRollingWindow(
+            maximumBufferDuration: 14.8,
+            updateInterval: 0.55,
+            finalSilenceDelay: 0.55,
+            voiceActivityMode: .leadingSilence
+        )
+
+        _ = window.append(
+            AudioChunk(
+                samples: Array(repeating: 0.05, count: 12 * 16_000),
+                sampleRate: 16_000,
+                channelCount: 1,
+                startTime: 0,
+                duration: 12
+            ),
+            activity: nil
+        )
+
+        // Default activationDuration (15.0) scales below maximumBufferDuration (14.8 * 0.75 = 11.1s)
+        // so shorter CoreML rolling windows trim cleanly before hard-chopping mid-sentence.
+        let trimmed = try XCTUnwrap(window.trimCommittedAudio(before: 10.0, contextPadding: 1.5))
+        XCTAssertEqual(trimmed, 8.5, accuracy: 0.001)
+
+        let final = try XCTUnwrap(window.finish().first)
+        XCTAssertEqual(final.startTime, 8.5, accuracy: 0.001)
+        XCTAssertEqual(final.audio.duration, 3.5, accuracy: 0.001)
+    }
+
     func testSpeechContextualRollingWindowFinalizesAfterSilence() throws {
         var window = SpeechContextualRollingWindow(
             maximumBufferDuration: 10.0,
@@ -4233,6 +4262,102 @@ final class CarbocationLocalSpeechTests: XCTestCase {
             }
             return false
         })
+    }
+
+    func testContextualWordAlignmentDeduplicatesFormattingVariantsAndBoundaryRevisions() async throws {
+        let audio = contextualTestAudio(chunkCount: 6)
+        let backend = SpeechBackendDescriptor(kind: .mock, displayName: "Mock")
+        let options = StreamingTranscriptionOptions(
+            transcription: TranscriptionOptions(timestampMode: .words, voiceActivityDetection: .disabled),
+            commitment: .localAgreement(iterations: 2),
+            strategy: .balanced,
+            implementation: .emulated,
+            emulation: EmulatedStreamingOptions(
+                window: .contextualRollingBuffer(maxDuration: 14.8, updateInterval: 0.5, finalSilenceDelay: 1.0)
+            )
+        )
+        let callCounter = SpeechChunkStreamingPipelineCallCounter()
+
+        var events: [TranscriptEvent] = []
+        let stream = SpeechChunkStreamingPipeline.stream(
+            audio: audio,
+            backend: backend,
+            options: options,
+            transcribeTimedResult: { _, _ in
+                let callIndex = await callCounter.next()
+                switch callIndex {
+                case 1:
+                    return timedWordResult([
+                        ("H20", 0.00, 0.40),
+                        ("again", 0.45, 0.80)
+                    ])
+                case 2:
+                    // Formatting flips "H20" -> "H-20" and starts "non-U.S."
+                    return timedWordResult([
+                        ("H-20", 0.02, 0.42),
+                        ("again", 0.45, 0.80),
+                        ("non-U.S.", 0.90, 1.40)
+                    ])
+                case 3:
+                    // "non-U.S." agrees & commits at 0.90..1.40
+                    return timedWordResult([
+                        ("H-20", 0.02, 0.42),
+                        ("again", 0.45, 0.80),
+                        ("non-U.S.", 0.90, 1.40),
+                        ("competitors", 1.45, 1.90)
+                    ])
+                case 4:
+                    // Next pass shifts "non-US" 80ms earlier (0.82..1.32 > 1.40 - 0.10) with different punctuation,
+                    // and emits fused "almost800" + "chap."
+                    return timedWordResult([
+                        ("non-US", 0.82, 1.32),
+                        ("competitors", 1.45, 1.90),
+                        ("almost800", 1.95, 2.40),
+                        ("chap.", 2.45, 2.85)
+                    ])
+                case 5:
+                    // Next pass splits "almost800" -> "almost" "$800" and revises "chap." -> "champ." on overlapping time
+                    return timedWordResult([
+                        ("non-US", 0.82, 1.32),
+                        ("competitors", 1.45, 1.90),
+                        ("almost", 1.95, 2.15),
+                        ("$800", 2.15, 2.40),
+                        ("million", 2.42, 2.70),
+                        ("chap.", 2.75, 3.15)
+                    ])
+                default:
+                    // Final pass revises committed "chap." (2.75..3.15) to "champ." (2.77..3.20) before "Look."
+                    return timedWordResult([
+                        ("million", 2.42, 2.70),
+                        ("champ.", 2.77, 3.20),
+                        ("Look.", 3.25, 3.60)
+                    ])
+                }
+            }
+        )
+
+        for try await event in stream {
+            events.append(event)
+        }
+
+        let completed = try XCTUnwrap(events.compactMap { event -> Transcript? in
+            if case .completed(let transcript) = event { return transcript }
+            return nil
+        }.last)
+        let text = completed.text
+        XCTAssertFalse(text.contains("H20 H-20"), text)
+        XCTAssertFalse(text.contains("H-20 H20"), text)
+        XCTAssertFalse(text.contains("non-US") && text.contains("non-U.S."), text)
+        XCTAssertFalse(text.contains("almost800"), text)
+        XCTAssertFalse(text.contains("chap. champ."), text)
+        XCTAssertTrue(text.contains("competitors"), text)
+        XCTAssertTrue(text.contains("$800 million"), text)
+        XCTAssertTrue(text.contains("Look."), text)
+
+        // Segment start times must remain monotonic so speaker attribution sorting cannot reorder them.
+        for pair in zip(completed.segments, completed.segments.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(pair.1.startTime, pair.0.startTime)
+        }
     }
 
     func testSpeechChunkStreamingPipelineContextualFlushesPendingTailWhenFinalRegresses() async throws {

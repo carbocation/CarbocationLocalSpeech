@@ -1,5 +1,5 @@
 import CarbocationLocalSpeech
-import CarbocationLocalSpeechRuntime
+@testable import CarbocationLocalSpeechRuntime
 import XCTest
 
 final class CarbocationLocalSpeechRuntimeTests: XCTestCase {
@@ -1451,6 +1451,45 @@ final class CarbocationLocalSpeechRuntimeTests: XCTestCase {
         XCTAssertEqual(loaded.selection, .installed(model.id))
         XCTAssertEqual(loaded.backend.kind, .whisperCpp)
         XCTAssertEqual(currentSelection, .installed(model.id))
+    }
+
+    func testDiarizationAutoEnablesWordTimestampsWhenSupportedByLoadedEngine() async throws {
+        let root = try makeTemporaryDirectory()
+        let source = root.appendingPathComponent("ggml-base.en.bin")
+        try Data("fake".utf8).write(to: source)
+
+        let library = SpeechModelLibrary(root: root.appendingPathComponent("SpeechModels", isDirectory: true))
+        let importResult = try await library.importFile(at: source, displayName: "Base")
+        let engine = LocalSpeechEngine()
+        _ = try await engine.load(
+            selection: .installed(importResult.model.id),
+            from: library,
+            options: SpeechLoadOptions(preload: false)
+        )
+
+        let defaultOptions = TranscriptionOptions()
+        XCTAssertEqual(defaultOptions.timestampMode, .segments)
+
+        let upgradedWordLevel = await resolvedTranscriptionOptionsForDiarization(
+            defaultOptions,
+            policy: .preferStandardWordLevel,
+            transcriber: engine
+        )
+        XCTAssertEqual(upgradedWordLevel.timestampMode, .words)
+
+        let keptSegmentLevel = await resolvedTranscriptionOptionsForDiarization(
+            defaultOptions,
+            policy: .segmentLargestOverlap,
+            transcriber: engine
+        )
+        XCTAssertEqual(keptSegmentLevel.timestampMode, .segments)
+
+        let keptWhenNoDiarization = await resolvedTranscriptionOptionsForDiarization(
+            defaultOptions,
+            policy: nil,
+            transcriber: engine
+        )
+        XCTAssertEqual(keptWhenNoDiarization.timestampMode, .segments)
     }
 
     func testLoadDoesNotRefreshLibraryForInstalledSelection() async throws {

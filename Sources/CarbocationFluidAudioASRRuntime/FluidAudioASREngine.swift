@@ -45,7 +45,7 @@ public enum FluidAudioASREngineError: Error, LocalizedError, Sendable {
     }
 }
 
-public struct FluidAudioASRConfiguration: Sendable {
+public struct FluidAudioASRConfiguration: Equatable, Sendable {
     public var modelsDirectory: URL?
     public var encoderPrecision: ParakeetEncoderPrecision
     public var eouChunkSize: StreamingChunkSize
@@ -165,6 +165,7 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
 
     private var loadedBackend: (any FluidAudioASRLoadedBackend)?
     private var loadedInfo: FluidAudioASRLoadedModelInfo?
+    private var loadedConfiguration: FluidAudioASRConfiguration?
     private var activeOperationCount = 0
     private var pendingMemoryPressureEviction = false
 
@@ -305,6 +306,15 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
     ) async throws -> FluidAudioASRLoadedModelInfo {
         let effectiveConfig = configuration ?? defaultConfiguration
 
+        if loadedBackend != nil,
+           let loadedInfo,
+           loadedInfo.modelID == model,
+           loadedConfiguration == effectiveConfig {
+            pendingMemoryPressureEviction = false
+            onProgress(FluidAudioASRInstallProgress(fractionCompleted: 1, phase: .finished(model)))
+            return loadedInfo
+        }
+
         beginOperation()
         defer { endOperation() }
 
@@ -336,6 +346,7 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
             )
             loadedBackend = backend
             loadedInfo = info
+            loadedConfiguration = effectiveConfig
             pendingMemoryPressureEviction = false
             onProgress(FluidAudioASRInstallProgress(fractionCompleted: 1, phase: .finished(model)))
             return info
@@ -353,6 +364,7 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
         let previous = loadedBackend
         loadedBackend = nil
         loadedInfo = nil
+        loadedConfiguration = nil
         if let previous {
             await previous.unload()
         }
@@ -565,8 +577,11 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
                     window: .contextualRollingBuffer(maxDuration: 8.0, updateInterval: 0.35, finalSilenceDelay: 0.45)
                 )
             case .automatic, .balanced:
+                // Stay strictly below the 14.96s (239,360-sample) frame-aligned
+                // CoreML encoder window in Parakeet TDT / Nemotron Unified so every
+                // rolling update decodes in a single encoder pass with no internal seam.
                 return EmulatedStreamingOptions(
-                    window: .contextualRollingBuffer(maxDuration: 15.0, updateInterval: 0.55, finalSilenceDelay: 0.55)
+                    window: .contextualRollingBuffer(maxDuration: 14.8, updateInterval: 0.55, finalSilenceDelay: 0.55)
                 )
             case .accurate:
                 return EmulatedStreamingOptions(
@@ -605,6 +620,7 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
             let previous = loadedBackend
             loadedBackend = nil
             loadedInfo = nil
+            loadedConfiguration = nil
             if let previous {
                 Task {
                     await previous.unload()

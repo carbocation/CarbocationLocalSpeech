@@ -73,7 +73,16 @@ internal enum FluidAudioTokenWordGrouping {
         for token in tokens {
             let normalizedRaw = token.text.replacingOccurrences(of: String(sentencePieceWordPrefix), with: " ")
             let visibleText = normalizedRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !visibleText.isEmpty else { continue }
+            guard !visibleText.isEmpty else {
+                // Standalone SentencePiece word-boundary tokens ("▁" / " ") precede
+                // currency and numeric pieces ("$", "800") in Parakeet/Nemotron; flush
+                // the current word so the next piece starts a separate word instead of
+                // gluing ("almost800", "almost$800").
+                if !normalizedRaw.isEmpty, !currentText.isEmpty {
+                    flushCurrent()
+                }
+                continue
+            }
 
             let tokenStart = clampTime(token.startTime)
             let tokenEnd = max(tokenStart, clampTime(token.endTime))
@@ -90,6 +99,10 @@ internal enum FluidAudioTokenWordGrouping {
             if let confidence = token.confidence, confidence.isFinite {
                 currentConfidenceTotal += confidence
                 currentConfidenceCount += 1
+            }
+
+            if endsWithWhitespace(normalizedRaw), !currentText.isEmpty {
+                flushCurrent()
             }
         }
 
@@ -236,6 +249,11 @@ internal enum FluidAudioTokenWordGrouping {
     private static func startsWithWhitespace(_ text: String) -> Bool {
         guard let first = text.unicodeScalars.first else { return false }
         return CharacterSet.whitespacesAndNewlines.contains(first)
+    }
+
+    private static func endsWithWhitespace(_ text: String) -> Bool {
+        guard let last = text.unicodeScalars.last else { return false }
+        return CharacterSet.whitespacesAndNewlines.contains(last)
     }
 
     private static func collapsedWhitespace(_ text: String) -> String {

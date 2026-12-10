@@ -1324,7 +1324,7 @@ private struct CLSSmokeRootView: View {
     }
 
     @discardableResult
-    private func stopListening(updateStatus: Bool = true, unloadProvider: Bool = true) -> Task<Void, Never>? {
+    private func stopListening(updateStatus: Bool = true, unloadProvider: Bool = false) -> Task<Void, Never>? {
         activeSessionID = nil
         let capture = captureSession
         captureSession = nil
@@ -1393,14 +1393,11 @@ private struct CLSSmokeRootView: View {
                 return
             }
 
-            switch plan.transcription.selection {
-            case .installed:
-                statusMessage = "Loading Whisper model. First run can take a few seconds..."
-            case .system:
-                statusMessage = "Loading selected provider..."
-            case .fluidAudio:
-                statusMessage = "Loading FluidAudio CoreML model. First run downloads and compiles on ANE..."
-            }
+            let alreadyLoadedSelection = await LocalSpeechEngine.shared.currentSelection()
+            statusMessage = Self.modelLoadStatusMessage(
+                for: plan.transcription,
+                alreadyLoadedSelection: alreadyLoadedSelection
+            )
 
             let loaded = try await LocalSpeechEngine.shared.load(
                 selection: plan.transcription.selection,
@@ -1474,6 +1471,7 @@ private struct CLSSmokeRootView: View {
                         transcription: TranscriptionOptions(
                             useCase: .dictation,
                             language: Locale.current.language.languageCode?.identifier,
+                            timestampMode: loaded.capabilities.supportsWordTimestamps ? .words : .segments,
                             voiceActivityDetection: VoiceActivityDetectionOptions(
                                 mode: vadMode.runtimeMode,
                                 sensitivity: vadSensitivity.runtimeSensitivity
@@ -1506,7 +1504,6 @@ private struct CLSSmokeRootView: View {
 
             await finishLiveRecording(recordingContext)
             guard activeSessionID == id else { return }
-            await LocalSpeechEngine.shared.unload()
             finishSession(id: id, message: "Listening completed.", tone: .secondary)
         } catch is CancellationError {
             await finishLiveRecording(recordingContext)
@@ -1849,6 +1846,12 @@ private struct CLSSmokeRootView: View {
                 return
             }
 
+            let alreadyLoadedSelection = await LocalSpeechEngine.shared.currentSelection()
+            fileStatusMessage = Self.modelLoadStatusMessage(
+                for: plan.transcription,
+                alreadyLoadedSelection: alreadyLoadedSelection
+            )
+
             let loaded = try await LocalSpeechEngine.shared.load(
                 selection: plan.transcription.selection,
                 from: library,
@@ -1908,6 +1911,7 @@ private struct CLSSmokeRootView: View {
                     transcription: TranscriptionOptions(
                         useCase: .general,
                         language: Locale.current.language.languageCode?.identifier,
+                        timestampMode: loaded.capabilities.supportsWordTimestamps ? .words : .segments,
                         voiceActivityDetection: VoiceActivityDetectionOptions(
                             mode: vadMode.runtimeMode,
                             sensitivity: vadSensitivity.runtimeSensitivity
@@ -2125,6 +2129,26 @@ private struct CLSSmokeRootView: View {
             return .lsEEND
         case .offline, nil:
             return nil
+        }
+    }
+
+    private static func modelLoadStatusMessage(
+        for plan: LocalSpeechLoadPlan,
+        alreadyLoadedSelection: SpeechModelSelection?
+    ) -> String {
+        if alreadyLoadedSelection == plan.selection {
+            return "Using loaded \(plan.displayName)..."
+        }
+        switch plan.selection {
+        case .installed:
+            return "Loading \(plan.displayName) from disk..."
+        case .system:
+            return "Loading \(plan.displayName)..."
+        case .fluidAudio:
+            if plan.availability == .available {
+                return "Loading \(plan.displayName) from disk (first launch of a new build compiles on ANE)..."
+            }
+            return "Downloading and compiling \(plan.displayName) on ANE..."
         }
     }
 

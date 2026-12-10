@@ -24,6 +24,30 @@ final class CarbocationFluidAudioASRRuntimeTests: XCTestCase {
         XCTAssertEqual(words[1].confidence ?? 0, 0.90, accuracy: 0.001)
     }
 
+    func testTokenWordGroupingFlushesWordOnStandaloneWhitespaceToken() {
+        let currencyTokens: [FluidAudioDecodedToken] = [
+            FluidAudioDecodedToken(text: "▁almost", startTime: 0.10, endTime: 0.35, confidence: 0.95),
+            FluidAudioDecodedToken(text: " ", startTime: 0.35, endTime: 0.40, confidence: 0.90),
+            FluidAudioDecodedToken(text: "$", startTime: 0.40, endTime: 0.45, confidence: 0.92),
+            FluidAudioDecodedToken(text: "800", startTime: 0.45, endTime: 0.70, confidence: 0.94),
+            FluidAudioDecodedToken(text: "▁million", startTime: 0.70, endTime: 1.00, confidence: 0.96)
+        ]
+
+        let currencyWords = FluidAudioTokenWordGrouping.transcriptWords(from: currencyTokens, clampingTo: 1.20)
+        XCTAssertEqual(currencyWords.map(\.text), ["almost", "$800", "million"])
+        XCTAssertEqual(currencyWords[0].endTime, 0.35, accuracy: 0.001)
+        XCTAssertEqual(currencyWords[1].startTime, 0.40, accuracy: 0.001)
+        XCTAssertEqual(currencyWords[1].endTime, 0.70, accuracy: 0.001)
+
+        let numericTokens: [FluidAudioDecodedToken] = [
+            FluidAudioDecodedToken(text: "▁almost", startTime: 0.10, endTime: 0.35),
+            FluidAudioDecodedToken(text: "▁", startTime: 0.35, endTime: 0.40),
+            FluidAudioDecodedToken(text: "800", startTime: 0.40, endTime: 0.70)
+        ]
+        let numericWords = FluidAudioTokenWordGrouping.transcriptWords(from: numericTokens, clampingTo: 1.00)
+        XCTAssertEqual(numericWords.map(\.text), ["almost", "800"])
+    }
+
     func testTokenWordGroupingSplitsSegmentsAtSentencesAndPauses() {
         let words = [
             TranscriptWord(text: "Good", startTime: 0.0, endTime: 0.3, confidence: 0.9),
@@ -315,7 +339,8 @@ final class CarbocationFluidAudioASRRuntimeTests: XCTestCase {
             model: .nemotronUnified
         )
         if case .contextualRollingBuffer(let maxDuration, let updateInterval, let finalSilenceDelay) = balancedNemotron.emulation.window {
-            XCTAssertEqual(maxDuration, 15.0)
+            XCTAssertEqual(maxDuration, 14.8)
+            XCTAssertLessThan(maxDuration, 14.96)
             XCTAssertEqual(updateInterval, 0.55)
             XCTAssertEqual(finalSilenceDelay, 0.55)
         } else {
@@ -460,6 +485,26 @@ final class CarbocationFluidAudioASRRuntimeTests: XCTestCase {
         let unloadCount = await factory.unloadCount
         XCTAssertEqual(unloadCount, 1)
     }
+
+    func testLoadReusesAlreadyLoadedModelForMatchingConfiguration() async throws {
+        let factory = MockFluidAudioASRBackendFactory()
+        let engine = FluidAudioASREngine(backendFactory: factory)
+
+        let first = try await engine.load(model: .parakeetTDTv3, installIfNeeded: false)
+        let second = try await engine.load(model: .parakeetTDTv3, installIfNeeded: false)
+
+        XCTAssertEqual(first, second)
+        let loadCountAfterReuse = await factory.loadCount
+        let unloadCountAfterReuse = await factory.unloadCount
+        XCTAssertEqual(loadCountAfterReuse, 1)
+        XCTAssertEqual(unloadCountAfterReuse, 0)
+
+        _ = try await engine.load(model: .nemotronUnified, installIfNeeded: false)
+        let loadCountAfterSwitch = await factory.loadCount
+        let unloadCountAfterSwitch = await factory.unloadCount
+        XCTAssertEqual(loadCountAfterSwitch, 2)
+        XCTAssertEqual(unloadCountAfterSwitch, 1)
+    }
 }
 
 private final class ProgressRecorder: @unchecked Sendable {
@@ -481,10 +526,15 @@ private final class ProgressRecorder: @unchecked Sendable {
 
 private actor MockFluidAudioASRBackendFactory: FluidAudioASRBackendFactory {
     private let nativeSession: (any FluidAudioNativeStreamingSession)?
+    private(set) var loadCount = 0
     private(set) var unloadCount = 0
 
     init(nativeSession: (any FluidAudioNativeStreamingSession)? = nil) {
         self.nativeSession = nativeSession
+    }
+
+    func incrementLoadCount() {
+        loadCount += 1
     }
 
     func incrementUnloadCount() {
@@ -497,6 +547,7 @@ private actor MockFluidAudioASRBackendFactory: FluidAudioASRBackendFactory {
         installIfNeeded _: Bool,
         onProgress _: @escaping @Sendable (FluidAudioASRInstallProgress) -> Void
     ) async throws -> any FluidAudioASRLoadedBackend {
+        await incrementLoadCount()
         let session = self.nativeSession
         return MockLoadedFluidAudioBackend(
             modelID: model,

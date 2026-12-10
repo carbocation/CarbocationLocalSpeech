@@ -1,3 +1,4 @@
+import CarbocationFluidAudioASRRuntime
 import CarbocationLocalSpeech
 import Foundation
 
@@ -26,12 +27,17 @@ public actor LocalSpeechAnalyzer: Sendable {
 
         let activeTranscriber = transcriber
         let activeDiarizer = diarizer
+        let transcriptionOptions = await resolvedTranscriptionOptionsForDiarization(
+            options.transcription,
+            policy: options.diarization?.policy,
+            transcriber: activeTranscriber
+        )
 
         return try await withThrowingTaskGroup(of: SpeechAnalysisSubResult.self) { group in
             group.addTask {
                 let transcript = try await activeTranscriber.transcribe(
                     file: url,
-                    options: options.transcription
+                    options: transcriptionOptions
                 )
                 return .transcript(transcript)
             }
@@ -77,12 +83,17 @@ public actor LocalSpeechAnalyzer: Sendable {
 
         let activeTranscriber = transcriber
         let activeDiarizer = diarizer
+        let transcriptionOptions = await resolvedTranscriptionOptionsForDiarization(
+            options.transcription,
+            policy: options.diarization?.policy,
+            transcriber: activeTranscriber
+        )
 
         return try await withThrowingTaskGroup(of: SpeechAnalysisSubResult.self) { group in
             group.addTask {
                 let transcript = try await activeTranscriber.transcribe(
                     audio: audio,
-                    options: options.transcription
+                    options: transcriptionOptions
                 )
                 return .transcript(transcript)
             }
@@ -165,6 +176,39 @@ public actor LocalSpeechAnalyzer: Sendable {
 private enum SpeechAnalysisSubResult: Sendable {
     case transcript(Transcript)
     case diarization(DiarizationResult)
+}
+
+/// Automatically requests word timestamps when word-level speaker attribution is
+/// active and the loaded transcriber advertises word-timestamp support, so
+/// `SpeakerAttributionMerger` can split segments cleanly on speaker-change words.
+internal func resolvedTranscriptionOptionsForDiarization(
+    _ options: TranscriptionOptions,
+    policy: SpeakerAttributionPolicy?,
+    transcriber: any SpeechTranscriber
+) async -> TranscriptionOptions {
+    guard let policy,
+          policy != .segmentLargestOverlap,
+          options.timestampMode == .segments
+    else {
+        return options
+    }
+
+    let supportsWordTimestamps: Bool
+    if let engine = transcriber as? LocalSpeechEngine {
+        supportsWordTimestamps = await engine.currentLoadedModelInfo()?.capabilities.supportsWordTimestamps == true
+    } else if let fluidEngine = transcriber as? FluidAudioASREngine {
+        supportsWordTimestamps = await fluidEngine.currentModelInfo()?.capabilities.supportsWordTimestamps == true
+    } else {
+        supportsWordTimestamps = false
+    }
+
+    guard supportsWordTimestamps else {
+        return options
+    }
+
+    var updated = options
+    updated.timestampMode = .words
+    return updated
 }
 
 private func makeSpeechAnalysisResult(
@@ -300,9 +344,15 @@ private func streamWithDiarization(
                 }
 
                 group.addTask {
+                    var streamingTranscriptionOptions = options.transcription
+                    streamingTranscriptionOptions.transcription = await resolvedTranscriptionOptionsForDiarization(
+                        options.transcription.transcription,
+                        policy: diarizationRequest.attributionPolicy,
+                        transcriber: transcriber
+                    )
                     let transcriptStream = transcriber.stream(
                         audio: audioBroadcast.asr,
-                        options: options.transcription
+                        options: streamingTranscriptionOptions
                     )
                     for try await event in transcriptStream {
                         try yieldStreamingEvents(await state.recordTranscription(event), to: continuation)

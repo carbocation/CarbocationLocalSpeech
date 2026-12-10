@@ -620,7 +620,14 @@ public struct EnergyVoiceActivityDetector: VoiceActivityDetecting {
         minimumRetainedDuration: TimeInterval = 1.0,
         activationDuration: TimeInterval = 15.0
     ) -> TimeInterval? {
-        guard duration > activationDuration,
+        // Scale activation below `maximumBufferDuration` so shorter rolling buffers
+        // (e.g. 8–14.8s CoreML windows) still trim cleanly at the committed frontier
+        // instead of hitting `trimIfNeeded()` and hard-chopping mid-sentence.
+        let effectiveActivationDuration = min(
+            activationDuration,
+            max(minimumRetainedDuration, maximumBufferDuration * 0.75)
+        )
+        guard duration > effectiveActivationDuration,
               let sampleRate,
               let startTime,
               let bufferEndTime,

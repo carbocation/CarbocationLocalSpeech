@@ -417,8 +417,11 @@ public actor FluidAudioStreamingSpeakerDiarizer: CarbocationLocalSpeech.Streamin
             rate > 0 ? StreamingAudioResampler(targetSampleRate: Double(rate), targetChannelCount: 1) : nil
         }
         var baseTime: TimeInterval?
+        var expectedNextStartTime: TimeInterval?
         var recoveryGeneration = 0
         var lastEmittedSnapshot: StreamingDiarizationSnapshot?
+        let gapPadThresholdSeconds: TimeInterval = 0.05
+        let maximumSilencePadGapSeconds: TimeInterval = 30.0
 
         func emitSnapshotIfNeeded(baseTime currentBaseTime: TimeInterval, tentative: Bool) {
             let snapshot = Self.mapSnapshot(
@@ -445,12 +448,12 @@ public actor FluidAudioStreamingSpeakerDiarizer: CarbocationLocalSpeech.Streamin
                     resampler?.reset()
                     diarizer.reset()
                     baseTime = chunk.startTime
+                    expectedNextStartTime = nil
                     recoveryGeneration += 1
                 } else if baseTime == nil {
                     baseTime = chunk.startTime
                 }
 
-                guard let currentBaseTime = baseTime else { continue }
                 let normalizedChunk: AudioChunk
                 if let resampler {
                     normalizedChunk = try resampler.process(chunk)
@@ -465,11 +468,52 @@ public actor FluidAudioStreamingSpeakerDiarizer: CarbocationLocalSpeech.Streamin
                 }
                 guard !normalizedChunk.samples.isEmpty else { continue }
 
+                // Keep Sortformer/LS-EEND's sample-counted timeline locked to real
+                // stream `chunk.startTime` across audio capture gaps so speaker turns
+                // cannot drift earlier than ASR word timestamps.
+                if let expected = expectedNextStartTime,
+                   normalizedChunk.sampleRate > 0 {
+                    let gap = normalizedChunk.startTime - expected
+                    if gap > maximumSilencePadGapSeconds {
+                        diarizer.reset()
+                        baseTime = normalizedChunk.startTime
+                        expectedNextStartTime = nil
+                        recoveryGeneration += 1
+                    } else if gap > gapPadThresholdSeconds {
+                        let totalGapSamples = Int((gap * normalizedChunk.sampleRate).rounded())
+                        if totalGapSamples > 0, let currentBaseTime = baseTime {
+                            let sliceSize = max(1, Int(normalizedChunk.sampleRate.rounded()))
+                            var silenceBuffer = [Float](repeating: 0, count: min(totalGapSamples, sliceSize))
+                            var remaining = totalGapSamples
+                            while remaining > 0 {
+                                try Task.checkCancellation()
+                                let count = min(remaining, sliceSize)
+                                if silenceBuffer.count != count {
+                                    silenceBuffer = [Float](repeating: 0, count: count)
+                                }
+                                if try diarizer.process(
+                                    samples: silenceBuffer,
+                                    sourceSampleRate: normalizedChunk.sampleRate
+                                ) != nil {
+                                    emitSnapshotIfNeeded(baseTime: currentBaseTime, tentative: true)
+                                }
+                                remaining -= count
+                            }
+                            expectedNextStartTime = expected + Double(totalGapSamples) / normalizedChunk.sampleRate
+                        }
+                    }
+                }
+
+                guard let currentBaseTime = baseTime else { continue }
                 if try diarizer.process(
                     samples: normalizedChunk.samples,
                     sourceSampleRate: normalizedChunk.sampleRate
                 ) != nil {
                     emitSnapshotIfNeeded(baseTime: currentBaseTime, tentative: true)
+                }
+                if normalizedChunk.sampleRate > 0 {
+                    let anchor = expectedNextStartTime ?? normalizedChunk.startTime
+                    expectedNextStartTime = anchor + Double(normalizedChunk.samples.count) / normalizedChunk.sampleRate
                 }
             }
 
