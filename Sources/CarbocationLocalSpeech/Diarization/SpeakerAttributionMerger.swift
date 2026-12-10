@@ -83,6 +83,9 @@ public enum SpeakerAttributionMerger {
                     }
                 }
 
+                propagateSpeakersToPunctuationTokens(&attributedWords)
+                smoothLiveUnattributedWordEdges(&attributedWords, timingOptions: timingOptions)
+
                 let wordGroups = groupedBySpeaker(attributedWords)
                 if wordGroups.count > 1 {
                     diagnostics.append(SpeechDiagnostic(
@@ -101,7 +104,7 @@ public enum SpeakerAttributionMerger {
 
                     newSegments.append(TranscriptSegment(
                         id: UUID(),
-                        text: group.map(\.text).joined(separator: " "),
+                        text: joinWordTexts(group.map(\.text)),
                         startTime: firstWord.startTime,
                         endTime: lastWord.endTime,
                         words: group,
@@ -415,6 +418,125 @@ public enum SpeakerAttributionMerger {
             time: start,
             code: .overlappingSpeechCollapsed
         ))
+    }
+
+    private static func propagateSpeakersToPunctuationTokens(_ words: inout [TranscriptWord]) {
+        guard words.contains(where: { $0.speaker != nil }) else { return }
+
+        var lastAttributedSpeaker: SpeakerID?
+        for index in words.indices {
+            if let speaker = words[index].speaker {
+                lastAttributedSpeaker = speaker
+            } else if isPunctuationOnly(words[index].text), let lastAttributedSpeaker {
+                words[index].speaker = lastAttributedSpeaker
+            }
+        }
+
+        // Handle any leading punctuation token before the first attributed word.
+        if let firstAttributedIndex = words.firstIndex(where: { $0.speaker != nil }),
+           let firstSpeaker = words[firstAttributedIndex].speaker {
+            for index in 0..<firstAttributedIndex where words[index].speaker == nil && isPunctuationOnly(words[index].text) {
+                words[index].speaker = firstSpeaker
+            }
+        }
+    }
+
+    private static func smoothLiveUnattributedWordEdges(
+        _ words: inout [TranscriptWord],
+        timingOptions: SpeakerAttributionTimingOptions
+    ) {
+        guard timingOptions.timingTolerance > 0,
+              words.count >= 2,
+              words.contains(where: { $0.speaker != nil }) else {
+            return
+        }
+
+        let maxEdgeGap = max(0.4, timingOptions.timingTolerance * 2.5)
+
+        // 1. Fill interior unattributed runs sandwiched between identical speakers.
+        var index = 0
+        while index < words.count {
+            guard words[index].speaker == nil else {
+                index += 1
+                continue
+            }
+            let runStart = index
+            while index < words.count && words[index].speaker == nil {
+                index += 1
+            }
+            let runEnd = index // exclusive
+            let runLength = runEnd - runStart
+
+            if runStart > 0, runEnd < words.count,
+               let leftSpeaker = words[runStart - 1].speaker,
+               let rightSpeaker = words[runEnd].speaker,
+               leftSpeaker == rightSpeaker {
+                let runDuration = max(0, words[runEnd - 1].endTime - words[runStart].startTime)
+                if runLength <= 4 && runDuration <= 2.0 {
+                    for fillIndex in runStart..<runEnd {
+                        words[fillIndex].speaker = leftSpeaker
+                    }
+                }
+            }
+        }
+
+        // 2. Absorb short contiguous leading unattributed words into the first attributed speaker
+        // (e.g. "All" at 2.00s immediately before "right," at 2.13s).
+        if let firstAttributed = words.firstIndex(where: { $0.speaker != nil }),
+           firstAttributed > 0,
+           firstAttributed <= 3,
+           let speaker = words[firstAttributed].speaker {
+            var cursor = firstAttributed - 1
+            while cursor >= 0 {
+                let gap = max(0, words[cursor + 1].startTime - words[cursor].endTime)
+                guard gap <= maxEdgeGap else { break }
+                words[cursor].speaker = speaker
+                cursor -= 1
+            }
+        }
+
+        // 3. Absorb short contiguous trailing unattributed words into the last attributed speaker.
+        if let lastAttributed = words.lastIndex(where: { $0.speaker != nil }),
+           lastAttributed < words.count - 1,
+           (words.count - 1 - lastAttributed) <= 3,
+           let speaker = words[lastAttributed].speaker {
+            var cursor = lastAttributed + 1
+            while cursor < words.count {
+                let gap = max(0, words[cursor].startTime - words[cursor - 1].endTime)
+                guard gap <= maxEdgeGap else { break }
+                words[cursor].speaker = speaker
+                cursor += 1
+            }
+        }
+    }
+
+    private static func isPunctuationOnly(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return trimmed.unicodeScalars.allSatisfy { CharacterSet.punctuationCharacters.contains($0) }
+    }
+
+    private static func isAttachingPunctuation(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let allowed = CharacterSet(charactersIn: ".,?!;:…)]}”’")
+        return trimmed.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    private static func joinWordTexts(_ texts: [String]) -> String {
+        var result = ""
+        for raw in texts {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if result.isEmpty {
+                result = trimmed
+            } else if isAttachingPunctuation(trimmed) {
+                result += trimmed
+            } else {
+                result += " " + trimmed
+            }
+        }
+        return result
     }
 
     private static func groupedBySpeaker(_ words: [TranscriptWord]) -> [[TranscriptWord]] {

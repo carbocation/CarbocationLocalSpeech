@@ -2563,6 +2563,42 @@ final class CarbocationLocalSpeechTests: XCTestCase {
         XCTAssertTrue(result.diagnostics.contains { $0.code == .overlappingSpeechCollapsed })
     }
 
+    func testSpeakerAttributionMergerKeepsZeroDurationPunctuationAndLiveLeadingEdgeWithSpeaker() {
+        let speaker0 = SpeakerID(rawValue: "speaker_0")
+        let transcript = Transcript(segments: [
+            TranscriptSegment(
+                text: "All right, what is going on?",
+                startTime: 2.00,
+                endTime: 3.40,
+                words: [
+                    TranscriptWord(text: "All", startTime: 2.00, endTime: 2.12),
+                    TranscriptWord(text: "right,", startTime: 2.14, endTime: 2.40),
+                    TranscriptWord(text: "what", startTime: 2.45, endTime: 2.70),
+                    TranscriptWord(text: "is", startTime: 2.72, endTime: 2.85),
+                    TranscriptWord(text: "going", startTime: 2.88, endTime: 3.10),
+                    TranscriptWord(text: "on", startTime: 3.12, endTime: 3.40),
+                    TranscriptWord(text: "?", startTime: 3.40, endTime: 3.40)
+                ]
+            )
+        ])
+        let diarization = DiarizationResult(
+            turns: [SpeakerTurn(speaker: speaker0, startTime: 2.28, endTime: 3.38)],
+            speakers: [Speaker(id: speaker0)],
+            duration: 3.5
+        )
+
+        let result = SpeakerAttributionMerger.merge(
+            transcript: transcript,
+            diarization: diarization,
+            policy: .preferStandardWordLevel,
+            timingOptions: .live
+        )
+
+        XCTAssertEqual(result.transcript.segments.count, 1)
+        XCTAssertEqual(result.transcript.segments[0].speaker, speaker0)
+        XCTAssertEqual(result.transcript.segments[0].text, "All right, what is going on?")
+    }
+
     func testAudioTemporaryFileWriterRoundTripsFloat32Samples() async throws {
         let sampleRate = 16_000.0
         let samples = (0..<1_600).map { index in

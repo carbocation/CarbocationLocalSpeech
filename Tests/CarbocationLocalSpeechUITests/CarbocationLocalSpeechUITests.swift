@@ -738,4 +738,40 @@ final class CarbocationLocalSpeechUITests: XCTestCase {
         XCTAssertEqual(snapshot.stableTurns[1].text, "Desktop video audio.")
         XCTAssertEqual(snapshot.stableTurns[1].startTime, 6.6, accuracy: 0.001)
     }
+
+    func testLiveTranscriptTurnAbsorbsLeadingEdgePunctuationAndLiveTrailingUnattributedSegmentsWithoutJumping() {
+        let speaker0 = SpeakerID(rawValue: "speaker_0")
+        let speaker1 = SpeakerID(rawValue: "speaker_1")
+        let segments = [
+            TranscriptSegment(text: "All", startTime: 2.0, endTime: 2.1, speaker: nil),
+            TranscriptSegment(text: "right, we are transcribing", startTime: 2.1, endTime: 4.0, speaker: speaker0),
+            TranscriptSegment(text: "?", startTime: 4.0, endTime: 4.0, speaker: nil),
+            TranscriptSegment(text: "Still waiting for diarizer", startTime: 4.2, endTime: 5.5, speaker: nil)
+        ]
+
+        let turns = LiveTranscriptTurn.turns(from: segments)
+        XCTAssertEqual(turns.count, 1)
+        XCTAssertEqual(turns[0].speaker, speaker0)
+        XCTAssertEqual(turns[0].text, "All right, we are transcribing? Still waiting for diarizer")
+
+        // Incremental streaming arrival must match full rebuilds identically (zero layout bounce).
+        var incremental = LiveTranscriptDebugSnapshot()
+        for count in 1...segments.count {
+            incremental.apply(StreamingTranscriptSnapshot(stable: Transcript(segments: Array(segments.prefix(count)))))
+        }
+        XCTAssertEqual(incremental.stableTurns, turns)
+        XCTAssertEqual(
+            incremental.formattedTranscriptText,
+            "Speaker 0:\nAll right, we are transcribing? Still waiting for diarizer"
+        )
+
+        // When a genuinely different speaker arrives after the unattributed segment, it splits cleanly.
+        let withSecondSpeaker = segments + [
+            TranscriptSegment(text: "Hello back.", startTime: 5.8, endTime: 6.5, speaker: speaker1)
+        ]
+        incremental.apply(StreamingTranscriptSnapshot(stable: Transcript(segments: withSecondSpeaker)))
+        XCTAssertEqual(incremental.stableTurns, LiveTranscriptTurn.turns(from: withSecondSpeaker))
+        XCTAssertEqual(incremental.stableTurns.last?.speaker, speaker1)
+        XCTAssertEqual(incremental.stableTurns.last?.text, "Hello back.")
+    }
 }

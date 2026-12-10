@@ -477,22 +477,32 @@ public actor AppleSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
             after: committedSegments,
             segmentStartTime: segment.startTime
         )
-        let finalText = (trimResult.removedTokenCount > 0 ? trimResult.text : text)
+        let trimmedAfterOverlap = (trimResult.removedTokenCount > 0 ? trimResult.text : text)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !finalText.isEmpty else { return nil }
+        guard !trimmedAfterOverlap.isEmpty else { return nil }
 
-        let remainingWords: [TranscriptWord]
+        let baseRemainingWords: [TranscriptWord]
         if trimResult.removedTokenCount > 0 {
-            remainingWords = trimLeadingWords(
+            baseRemainingWords = trimLeadingWords(
                 from: segment.words,
                 removingTokenCount: trimResult.removedTokenCount
             )
         } else {
-            remainingWords = segment.words
+            baseRemainingWords = segment.words
         }
 
+        let deduped = stripDuplicateLeadingPunctuation(
+            in: trimmedAfterOverlap,
+            words: baseRemainingWords,
+            after: committedSegments
+        )
+        let finalText = deduped.text
+        guard !finalText.isEmpty else { return nil }
+        let remainingWords = deduped.words
+
         let startTime: TimeInterval
-        if let firstWordStart = remainingWords.first?.startTime, trimResult.removedTokenCount > 0 {
+        if let firstWordStart = remainingWords.first?.startTime,
+           trimResult.removedTokenCount > 0 || finalText != trimmedAfterOverlap {
             startTime = max(segment.startTime, firstWordStart)
         } else if trimResult.removedTokenCount > 0 {
             startTime = max(segment.startTime, committedSegments.last?.endTime ?? segment.startTime)
@@ -673,6 +683,69 @@ public actor AppleSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
         return (trimmed, duplicateTokenCount)
     }
 
+    internal nonisolated static func isAttachingPunctuation(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let allowed = CharacterSet(charactersIn: ".,?!;:…)]}”’")
+        return trimmed.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    private nonisolated static func stripDuplicateLeadingPunctuation(
+        in text: String,
+        words: [TranscriptWord],
+        after committedSegments: [TranscriptSegment]
+    ) -> (text: String, words: [TranscriptWord]) {
+        guard let lastCommittedText = committedSegments.last?.text.trimmingCharacters(in: .whitespacesAndNewlines),
+              !lastCommittedText.isEmpty else {
+            return (text, words)
+        }
+
+        if isAttachingPunctuation(text) {
+            if lastCommittedText.hasSuffix(text) {
+                return ("", [])
+            }
+            return (text, words)
+        }
+
+        let attachingSet = CharacterSet(charactersIn: ".,?!;:…")
+        var cursor = text.startIndex
+        while cursor < text.endIndex,
+              text[cursor].unicodeScalars.allSatisfy({ attachingSet.contains($0) }) {
+            cursor = text.index(after: cursor)
+        }
+        guard cursor > text.startIndex else {
+            return (text, words)
+        }
+
+        let leadingPunctuation = String(text[..<cursor])
+        let lastScalarMatches = lastCommittedText.hasSuffix(leadingPunctuation)
+            || (lastCommittedText.unicodeScalars.last.map { attachingSet.contains($0) } ?? false)
+        guard lastScalarMatches else {
+            return (text, words)
+        }
+
+        let strippedText = String(text[cursor...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        var strippedWords = words
+        while let first = strippedWords.first {
+            let trimmedWord = first.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isAttachingPunctuation(trimmedWord) {
+                strippedWords.removeFirst()
+                continue
+            }
+            if trimmedWord.hasPrefix(leadingPunctuation) {
+                let remainder = String(trimmedWord.dropFirst(leadingPunctuation.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if remainder.isEmpty {
+                    strippedWords.removeFirst()
+                } else {
+                    strippedWords[0].text = remainder
+                }
+            }
+            break
+        }
+        return (strippedText, strippedWords)
+    }
+
     private nonisolated static func trimLeadingSeparators(_ text: String) -> String {
         let separators = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
         var startIndex = text.startIndex
@@ -821,26 +894,43 @@ enum AppleSpeechRunWordExtractor {
 
             let validRange = normalizedRange(start: run.startTime, end: run.endTime)
             if parts.count == 1 {
-                if leadingWhitespace || pendingWordBoundary {
-                    flushCurrent()
+                let part = parts[0]
+                if AppleSpeechEngine.isAttachingPunctuation(part) {
+                    if !currentText.isEmpty {
+                        appendPiece(
+                            part,
+                            startTime: validRange?.start,
+                            endTime: validRange?.end,
+                            confidence: run.confidence
+                        )
+                    } else if !drafts.isEmpty {
+                        drafts[drafts.count - 1].text += part
+                        if let end = validRange?.end {
+                            drafts[drafts.count - 1].endTime = max(drafts[drafts.count - 1].endTime ?? end, end)
+                        }
+                    } else {
+                        appendPiece(
+                            part,
+                            startTime: validRange?.start,
+                            endTime: validRange?.end,
+                            confidence: run.confidence
+                        )
+                    }
+                } else {
+                    if leadingWhitespace || pendingWordBoundary {
+                        flushCurrent()
+                    }
+                    appendPiece(
+                        part,
+                        startTime: validRange?.start,
+                        endTime: validRange?.end,
+                        confidence: run.confidence
+                    )
                 }
-                appendPiece(
-                    parts[0],
-                    startTime: validRange?.start,
-                    endTime: validRange?.end,
-                    confidence: run.confidence
-                )
             } else {
                 let totalWeight = parts.reduce(0) { $0 + max(1, $1.count) }
                 var consumedWeight = 0
                 for (index, part) in parts.enumerated() {
-                    if index == 0 {
-                        if leadingWhitespace || pendingWordBoundary {
-                            flushCurrent()
-                        }
-                    } else {
-                        flushCurrent()
-                    }
                     let weight = max(1, part.count)
                     let subRange: (start: TimeInterval, end: TimeInterval)?
                     if let validRange {
@@ -852,6 +942,38 @@ enum AppleSpeechRunWordExtractor {
                         subRange = nil
                     }
                     consumedWeight += weight
+
+                    if AppleSpeechEngine.isAttachingPunctuation(part) {
+                        if !currentText.isEmpty {
+                            appendPiece(
+                                part,
+                                startTime: subRange?.start,
+                                endTime: subRange?.end,
+                                confidence: run.confidence
+                            )
+                        } else if !drafts.isEmpty {
+                            drafts[drafts.count - 1].text += part
+                            if let end = subRange?.end {
+                                drafts[drafts.count - 1].endTime = max(drafts[drafts.count - 1].endTime ?? end, end)
+                            }
+                        } else {
+                            appendPiece(
+                                part,
+                                startTime: subRange?.start,
+                                endTime: subRange?.end,
+                                confidence: run.confidence
+                            )
+                        }
+                        continue
+                    }
+
+                    if index == 0 {
+                        if leadingWhitespace || pendingWordBoundary {
+                            flushCurrent()
+                        }
+                    } else {
+                        flushCurrent()
+                    }
                     appendPiece(
                         part,
                         startTime: subRange?.start,
@@ -1635,6 +1757,23 @@ private actor AppleLiveResultCoordinator {
             after: committed
         ) else {
             return false
+        }
+
+        if AppleSpeechEngine.isAttachingPunctuation(committedSegment.text),
+           var last = committed.last {
+            let punctuation = committedSegment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if last.text.hasSuffix(punctuation) {
+                return false
+            }
+            last.text += punctuation
+            last.endTime = max(last.endTime, committedSegment.endTime)
+            if !last.words.isEmpty {
+                let lastIndex = last.words.count - 1
+                last.words[lastIndex].text += punctuation
+                last.words[lastIndex].endTime = max(last.words[lastIndex].endTime, committedSegment.endTime)
+            }
+            committed[committed.count - 1] = last
+            return true
         }
 
         if committed.contains(where: { sameRange($0, committedSegment) && $0.text == committedSegment.text }) {

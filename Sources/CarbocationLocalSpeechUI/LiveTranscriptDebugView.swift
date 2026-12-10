@@ -40,20 +40,58 @@ public struct LiveTranscriptTurn: Identifiable, Equatable, Sendable {
         guard !nonEmpty.isEmpty else { return [] }
 
         let hasAnySpeaker = nonEmpty.contains { $0.segment.speaker != nil }
-
-        // Resolve transient unattributed gaps sandwiched between identical speakers
-        // (e.g. a 1-2 word diarization hesitation mid-sentence) so they don't break
-        // a speaker's paragraph with a jarring unattributed label.
         var resolvedSpeakers: [SpeakerID?] = nonEmpty.map(\.segment.speaker)
-        if hasAnySpeaker, nonEmpty.count >= 3 {
-            for index in 1..<(nonEmpty.count - 1) where resolvedSpeakers[index] == nil {
-                let item = nonEmpty[index]
-                let duration = max(0, item.segment.endTime - item.segment.startTime)
-                guard item.text.count <= 48, duration <= 2.5 else { continue }
-                if let previousSpeaker = resolvedSpeakers[index - 1],
-                   let nextSpeaker = nextKnownSpeaker(after: index, in: nonEmpty),
-                   previousSpeaker == nextSpeaker {
-                    resolvedSpeakers[index] = previousSpeaker
+
+        if hasAnySpeaker {
+            // 1. Standalone punctuation segments never belong to a separate speaker block.
+            for index in nonEmpty.indices where resolvedSpeakers[index] == nil && isAttachingPunctuation(nonEmpty[index].text) {
+                if index > 0, let prev = resolvedSpeakers[index - 1] {
+                    resolvedSpeakers[index] = prev
+                } else if let next = nextKnownSpeaker(after: index, in: nonEmpty, maxSkippedChars: .max) {
+                    resolvedSpeakers[index] = next
+                }
+            }
+
+            // 2. Absorb short contiguous leading unattributed fragments right before the first
+            // attributed speaker (e.g. "All" at 0:02 immediately before "right,..." at 0:02).
+            if let firstAttributedIndex = resolvedSpeakers.firstIndex(where: { $0 != nil }),
+               firstAttributedIndex > 0,
+               let firstSpeaker = resolvedSpeakers[firstAttributedIndex] {
+                var absorbedChars = 0
+                var cursor = firstAttributedIndex - 1
+                while cursor >= 0, resolvedSpeakers[cursor] == nil {
+                    let gap = max(0, nonEmpty[cursor + 1].segment.startTime - nonEmpty[cursor].segment.endTime)
+                    let nextChars = absorbedChars + nonEmpty[cursor].text.count
+                    guard gap <= 1.5, nextChars <= 80 else { break }
+                    resolvedSpeakers[cursor] = firstSpeaker
+                    absorbedChars = nextChars
+                    cursor -= 1
+                }
+            }
+
+            // 3. Bridge transient interior unattributed gaps sandwiched between identical speakers
+            // so diarization hesitations never split a speaker's paragraph.
+            if nonEmpty.count >= 3 {
+                for index in 1..<(nonEmpty.count - 1) where resolvedSpeakers[index] == nil {
+                    let item = nonEmpty[index]
+                    let duration = max(0, item.segment.endTime - item.segment.startTime)
+                    guard item.text.count <= 120, duration <= 4.0 else { continue }
+                    if let previousSpeaker = resolvedSpeakers[index - 1],
+                       let nextSpeaker = nextKnownSpeaker(after: index, in: nonEmpty, maxSkippedChars: 120),
+                       previousSpeaker == nextSpeaker {
+                        resolvedSpeakers[index] = previousSpeaker
+                    }
+                }
+            }
+
+            // 4. Keep trailing unattributed segments at the live frontier attached to the active
+            // speaker instead of flashing a temporary "Unattributed" header block that disappears
+            // a second later when streaming diarization catches up.
+            if let lastAttributedIndex = resolvedSpeakers.lastIndex(where: { $0 != nil }),
+               lastAttributedIndex < resolvedSpeakers.count - 1,
+               let lastSpeaker = resolvedSpeakers[lastAttributedIndex] {
+                for index in (lastAttributedIndex + 1)..<resolvedSpeakers.count where resolvedSpeakers[index] == nil {
+                    resolvedSpeakers[index] = lastSpeaker
                 }
             }
         }
@@ -62,8 +100,9 @@ public struct LiveTranscriptTurn: Identifiable, Equatable, Sendable {
         for (index, item) in nonEmpty.enumerated() {
             let speaker = resolvedSpeakers[index]
             let label = speaker.map(Self.displayName(for:))
-            if var last = result.last, last.speaker == speaker {
-                last.text += " " + item.text
+            if var last = result.last,
+               last.speaker == speaker || isAttachingPunctuation(item.text) {
+                last.text = Self.appendTurnText(item.text, to: last.text)
                 last.endTime = max(last.endTime, item.segment.endTime)
                 result[result.count - 1] = last
             } else {
@@ -80,9 +119,52 @@ public struct LiveTranscriptTurn: Identifiable, Equatable, Sendable {
         return result
     }
 
+    public static func formattedTranscript(from turns: [LiveTranscriptTurn], volatileText: String = "") -> String {
+        let hasSpeakers = turns.contains { $0.speaker != nil }
+        var blocks: [String] = []
+        for turn in turns {
+            let trimmed = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if hasSpeakers {
+                let header = turn.speakerLabel ?? "Unattributed"
+                blocks.append("\(header):\n\(trimmed)")
+            } else {
+                blocks.append(trimmed)
+            }
+        }
+
+        let trimmedVolatile = volatileText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedVolatile.isEmpty {
+            blocks.append(trimmedVolatile)
+        }
+
+        return blocks.joined(separator: hasSpeakers ? "\n\n" : "\n")
+    }
+
+    internal static func isAttachingPunctuation(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let allowed = CharacterSet(charactersIn: ".,?!;:…)]}”’")
+        return trimmed.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    internal static func appendTurnText(_ addition: String, to existing: String) -> String {
+        let trimmed = addition.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return existing }
+        guard !existing.isEmpty else { return trimmed }
+        if isAttachingPunctuation(trimmed) {
+            if existing.hasSuffix(trimmed) {
+                return existing
+            }
+            return existing + trimmed
+        }
+        return existing + " " + trimmed
+    }
+
     private static func nextKnownSpeaker(
         after index: Int,
-        in items: [(segment: TranscriptSegment, text: String)]
+        in items: [(segment: TranscriptSegment, text: String)],
+        maxSkippedChars: Int
     ) -> SpeakerID? {
         var cursor = index + 1
         var skippedChars = 0
@@ -91,7 +173,7 @@ public struct LiveTranscriptTurn: Identifiable, Equatable, Sendable {
                 return speaker
             }
             skippedChars += items[cursor].text.count
-            if skippedChars > 48 {
+            if skippedChars > maxSkippedChars {
                 return nil
             }
             cursor += 1
@@ -205,6 +287,7 @@ public struct SpeakerTranscriptTurnsView: View {
                         .id("volatile-tail")
                 }
             }
+            .transaction { $0.animation = nil }
             .frame(maxWidth: 780, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -239,6 +322,7 @@ public struct SpeakerTranscriptTurnsView: View {
                 .lineSpacing(5)
                 .foregroundStyle(.primary)
                 .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 2)
@@ -254,6 +338,7 @@ public struct SpeakerTranscriptTurnsView: View {
                 .font(.system(size: 15, weight: .regular))
                 .lineSpacing(5)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 12)
@@ -545,7 +630,7 @@ public struct LiveTranscriptDebugView: View {
     }
 
     private func copyTranscript(_ snapshot: LiveTranscriptDebugSnapshot) {
-        copyToPasteboard(snapshot.transcriptText)
+        copyToPasteboard(snapshot.formattedTranscriptText)
     }
 
     private func copyToPasteboard(_ text: String) {
@@ -715,6 +800,16 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
         }
 
         return "\(stableText) \(volatileText)"
+    }
+
+    /// Formatted transcript text for clipboard export: includes speaker headers and
+    /// paragraph breaks when speaker diarization turns are present.
+    public var formattedTranscriptText: String {
+        let formatted = LiveTranscriptTurn.formattedTranscript(
+            from: stableTurns,
+            volatileText: volatileLiveBubbleText
+        )
+        return formatted.isEmpty ? transcriptText : formatted
     }
 
     public var hasTranscriptText: Bool {
@@ -907,17 +1002,22 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
 
         var appendedNonEmptyCount = 0
         var shouldRebuildTurns = false
+        var sawUnattributedTail = stableSnapshotSignature.speakerSignature.last == .some(nil)
+            || stableTurns.dropFirst(archivedTurns.count).contains { $0.speaker == nil }
         for segment in segments.dropFirst(previousSourceSegmentCount) {
             let text = Self.trim(segment.text)
             guard !text.isEmpty else { continue }
 
             appendStableText(text, speaker: segment.speaker)
-            let currentSessionTurnCount = stableTurns.count - archivedTurns.count
-            if segment.speaker != nil, currentSessionTurnCount >= 2, stableTurns.last?.speaker == nil {
-                // Newly attributed segment may bridge a preceding short unattributed gap.
+            if segment.speaker != nil, sawUnattributedTail {
+                // Newly attributed segment may absorb a leading unattributed prefix or
+                // separate a provisionally-attached trailing unattributed segment.
                 shouldRebuildTurns = true
             } else {
                 appendStableTurn(segment: segment, text: text, timeOffset: archivedProcessedDuration)
+                if segment.speaker == nil {
+                    sawUnattributedTail = true
+                }
             }
             appendedNonEmptyCount += 1
             applyLatestStableSegment(segment, text: text, timeOffset: archivedProcessedDuration)
@@ -944,8 +1044,11 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
         let startTime = segment.startTime + timeOffset
         let endTime = max(segment.startTime, segment.endTime) + timeOffset
         let currentSessionTurnCount = stableTurns.count - archivedTurns.count
-        if currentSessionTurnCount > 0, var last = stableTurns.last, last.speaker == segment.speaker {
-            last.text += " " + text
+        if currentSessionTurnCount > 0, var last = stableTurns.last,
+           last.speaker == segment.speaker
+            || LiveTranscriptTurn.isAttachingPunctuation(text)
+            || (segment.speaker == nil && last.speaker != nil) {
+            last.text = LiveTranscriptTurn.appendTurnText(text, to: last.text)
             last.endTime = max(last.endTime, endTime)
             stableTurns[stableTurns.count - 1] = last
         } else {

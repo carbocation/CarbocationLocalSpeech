@@ -280,6 +280,58 @@ final class CarbocationAppleSpeechRuntimeTests: XCTestCase {
         XCTAssertEqual(merged.transcript.segments[1].text, "everyone welcome.")
     }
 
+    func testAppleSpeechExtractorAttachesStandalonePunctuationRunsToPrecedingWord() {
+        let runs: [AppleSpeechAttributedRun] = [
+            AppleSpeechAttributedRun(text: "with ", startTime: 0.0, endTime: 0.3, confidence: 0.95),
+            AppleSpeechAttributedRun(text: "transcription ", startTime: 0.3, endTime: 0.9, confidence: 0.94),
+            AppleSpeechAttributedRun(text: "?", startTime: nil, endTime: nil, confidence: nil)
+        ]
+
+        let words = AppleSpeechRunWordExtractor.extractWords(
+            from: runs,
+            segmentStartTime: 0.0,
+            segmentEndTime: 0.9
+        )
+
+        XCTAssertEqual(words.map(\.text), ["with", "transcription?"])
+        XCTAssertEqual(words.last?.startTime ?? -1, 0.3, accuracy: 0.001)
+        XCTAssertEqual(words.last?.endTime ?? -1, 0.9, accuracy: 0.001)
+    }
+
+    func testAppleSpeechUncommittedSegmentStripsDuplicateLeadingPunctuationAfterCommittedPunctuation() {
+        let committed = [
+            TranscriptSegment(
+                text: "with this transcription?",
+                startTime: 0.0,
+                endTime: 2.0,
+                words: [
+                    TranscriptWord(text: "with", startTime: 0.0, endTime: 0.4),
+                    TranscriptWord(text: "this", startTime: 0.5, endTime: 0.9),
+                    TranscriptWord(text: "transcription?", startTime: 1.0, endTime: 2.0)
+                ]
+            )
+        ]
+
+        let duplicateOnly = TranscriptSegment(text: "?", startTime: 2.0, endTime: 2.0)
+        XCTAssertNil(AppleSpeechEngine.uncommittedSegment(from: duplicateOnly, after: committed))
+
+        let repeatedLead = TranscriptSegment(
+            text: "? Wow this is great",
+            startTime: 2.0,
+            endTime: 3.5,
+            words: [
+                TranscriptWord(text: "?", startTime: 2.0, endTime: 2.0),
+                TranscriptWord(text: "Wow", startTime: 2.1, endTime: 2.5),
+                TranscriptWord(text: "this", startTime: 2.6, endTime: 2.9),
+                TranscriptWord(text: "is", startTime: 3.0, endTime: 3.1),
+                TranscriptWord(text: "great", startTime: 3.2, endTime: 3.5)
+            ]
+        )
+        let cleaned = AppleSpeechEngine.uncommittedSegment(from: repeatedLead, after: committed)
+        XCTAssertEqual(cleaned?.text, "Wow this is great")
+        XCTAssertEqual(cleaned?.words.map(\.text), ["Wow", "this", "is", "great"])
+    }
+
 #if canImport(Speech) && CARBOCATION_HAS_MODERN_SPEECH
     func testModernAttributedStringBridgeExtractsSpeechAttributes() {
         guard #available(macOS 26.0, iOS 26.0, *) else { return }
