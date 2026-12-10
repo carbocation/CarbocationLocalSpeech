@@ -27,6 +27,7 @@ private final class CLSSmokeLiveDiagnosticsState {
     var lastSummaryLogDate = Date.distantPast
     var lastSegmentCount = 0
     var hasLoggedEventCap = false
+    var hasReceivedSpeakerAttributedSnapshot = false
 
     func reset() {
         eventDescriptions.removeAll(keepingCapacity: true)
@@ -37,6 +38,7 @@ private final class CLSSmokeLiveDiagnosticsState {
         lastSummaryLogDate = Date.distantPast
         lastSegmentCount = 0
         hasLoggedEventCap = false
+        hasReceivedSpeakerAttributedSnapshot = false
     }
 }
 
@@ -1527,6 +1529,7 @@ private struct CLSSmokeRootView: View {
         audioInputMonitorStore.reset()
         if preserveTranscript {
             cancelDeferredTranscriptDisplayRefresh()
+            liveDiagnostics.hasReceivedSpeakerAttributedSnapshot = false
             liveDiagnostics.transcriptSnapshot.beginNewSessionPreservingTranscript()
             visibleTranscriptSnapshot = liveDiagnostics.transcriptSnapshot
             resetDiagnosticThrottleState()
@@ -2477,7 +2480,21 @@ private struct CLSSmokeRootView: View {
     private func appendAnalysisEvent(_ event: StreamingSpeechAnalysisEvent) {
         switch event {
         case .transcription(let transcriptEvent):
-            appendEvent(transcriptEvent)
+            if liveDiagnostics.hasReceivedSpeakerAttributedSnapshot {
+                switch transcriptEvent {
+                case .snapshot, .completed:
+                    // Ignore raw unattributed ASR snapshots once live speaker attribution is active
+                    // so the transcript never flashes between unattributed and speaker-grouped turns.
+                    return
+                case .diagnostic(let diagnostic) where diagnostic.code == .diarizationDropped:
+                    liveDiagnostics.hasReceivedSpeakerAttributedSnapshot = false
+                    appendEvent(transcriptEvent)
+                default:
+                    appendEvent(transcriptEvent)
+                }
+            } else {
+                appendEvent(transcriptEvent)
+            }
         case .diarization(let snapshot):
             let description = Self.diarizationSnapshotDescription(snapshot)
             if description != lastDiarizationDiagnosticMessage {
@@ -2488,6 +2505,7 @@ private struct CLSSmokeRootView: View {
                 )))
             }
         case .speakerAttributedSnapshot(let snapshot):
+            liveDiagnostics.hasReceivedSpeakerAttributedSnapshot = true
             appendEvent(.snapshot(snapshot))
         case .completed(let result):
             appendEvent(.diagnostic(TranscriptionDiagnostic(
@@ -2496,6 +2514,8 @@ private struct CLSSmokeRootView: View {
             )))
             if let speakerAttributedTranscript = result.speakerAttributedTranscript {
                 appendEvent(.completed(speakerAttributedTranscript))
+            } else if let rawTranscript = result.transcript {
+                appendEvent(.completed(rawTranscript))
             }
         }
     }

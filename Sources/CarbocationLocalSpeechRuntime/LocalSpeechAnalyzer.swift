@@ -697,13 +697,19 @@ private actor StreamingSpeechAnalysisState {
         }
 
         let diarization = diarizationSnapshot.diarization
-        guard !diarization.turns.isEmpty else { return nil }
+        if diarization.turns.isEmpty {
+            // If old diarization turns were pruned during a long pause, keep emitting the
+            // restored attributed snapshot so UI consumers never stall or lose speaker turns.
+            guard lastEmittedSpeakerAttributedSnapshot != nil else { return nil }
+            return transcriptSnapshot
+        }
         guard let horizon = attributionHorizon(
             transcriptSnapshot: transcriptSnapshot,
             diarizationSnapshot: diarizationSnapshot,
             request: diarizationRequest
         ) else {
-            return nil
+            guard lastEmittedSpeakerAttributedSnapshot != nil else { return nil }
+            return transcriptSnapshot
         }
 
         let windowStart = liveWindowStart(
