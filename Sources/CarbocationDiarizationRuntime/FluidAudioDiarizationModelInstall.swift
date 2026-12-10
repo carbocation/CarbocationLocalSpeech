@@ -18,6 +18,28 @@ public struct FluidAudioModelInstallProgress: Hashable, Sendable {
         self.fractionCompleted = min(1, max(0, fractionCompleted))
         self.phase = phase
     }
+
+    public func providerInstallProgress(displayName: String? = nil) -> SpeechProviderInstallProgress {
+        let mappedPhase: SpeechProviderInstallPhase
+        switch phase {
+        case .starting:
+            mappedPhase = .starting
+        case .listing:
+            mappedPhase = .listing
+        case .downloading(let completedFiles, let totalFiles):
+            mappedPhase = .downloading(completedFiles: completedFiles, totalFiles: totalFiles)
+        case .compiling(let modelName):
+            mappedPhase = .compiling(modelName: modelName)
+        case .finished:
+            mappedPhase = .finished
+        }
+        return SpeechProviderInstallProgress(
+            selection: nil,
+            displayName: displayName,
+            fractionCompleted: fractionCompleted,
+            phase: mappedPhase
+        )
+    }
 }
 
 internal enum FluidAudioModelInstallFailureKind: Sendable {

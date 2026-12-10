@@ -153,6 +153,27 @@ internal protocol FluidAudioASRBackendFactory: Sendable {
         installIfNeeded: Bool,
         onProgress: @escaping @Sendable (FluidAudioASRInstallProgress) -> Void
     ) async throws -> any FluidAudioASRLoadedBackend
+
+    func install(
+        model: FluidAudioASRModelID,
+        configuration: FluidAudioASRConfiguration,
+        onProgress: @escaping @Sendable (FluidAudioASRInstallProgress) -> Void
+    ) async throws
+}
+
+extension FluidAudioASRBackendFactory {
+    func install(
+        model: FluidAudioASRModelID,
+        configuration: FluidAudioASRConfiguration,
+        onProgress: @escaping @Sendable (FluidAudioASRInstallProgress) -> Void
+    ) async throws {
+        _ = try await load(
+            model: model,
+            configuration: configuration,
+            installIfNeeded: true,
+            onProgress: onProgress
+        )
+    }
 }
 
 @available(macOS 14.0, iOS 17.0, *)
@@ -216,10 +237,10 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
             ) ? .available : .unavailable(.assetDownloadRequired)
         case .parakeetEOU:
             let modelDir = resolvedParakeetEOUModelDirectory(configuration: configuration)
-            let exists = ModelNames.ParakeetEOU.requiredModels.allSatisfy { file in
-                FileManager.default.fileExists(atPath: modelDir.appendingPathComponent(file).path)
-            }
-            return exists ? .available : .unavailable(.assetDownloadRequired)
+            return modelArtifactsComplete(
+                at: modelDir,
+                requiredFiles: ModelNames.ParakeetEOU.requiredModels
+            ) ? .available : .unavailable(.assetDownloadRequired)
         case .nemotronUnified:
             let modelDir = resolvedNemotronUnifiedModelDirectory(configuration: configuration)
             let family = UnifiedModelFamily.nemotronMultilingual(.auto)
@@ -263,6 +284,63 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
         #endif
     }
 
+    public nonisolated static func defaultModelsRootDirectory(
+        configuration: FluidAudioASRConfiguration = FluidAudioASRConfiguration()
+    ) -> URL {
+        configuration.modelsDirectory ?? resolvedFluidAudioDefaultModelsRoot()
+    }
+
+    public nonisolated static func modelDirectory(
+        for model: FluidAudioASRModelID,
+        configuration: FluidAudioASRConfiguration = FluidAudioASRConfiguration()
+    ) -> URL {
+        switch model {
+        case .parakeetTDTv3:
+            return resolvedParakeetTDTDirectory(version: .v3, configuration: configuration)
+        case .parakeetTDTv2:
+            return resolvedParakeetTDTDirectory(version: .v2, configuration: configuration)
+        case .parakeetEOU:
+            return resolvedParakeetEOUModelDirectory(configuration: configuration)
+        case .nemotronUnified:
+            return resolvedNemotronUnifiedModelDirectory(configuration: configuration)
+        case .nemotronTranscribeLite:
+            return resolvedNemotronTranscribeLiteModelDirectory(configuration: configuration)
+        case .cohereTranscribe2Nano:
+            return resolvedCohereModelDirectory(model: .transcribe2Nano, configuration: configuration)
+        case .cohereTranscribe2:
+            return resolvedCohereModelDirectory(model: .transcribe2, configuration: configuration)
+        case .senseVoice:
+            return resolvedSenseVoiceModelDirectory(configuration: configuration)
+        }
+    }
+
+    public nonisolated static func storageState(
+        for model: FluidAudioASRModelID,
+        configuration: FluidAudioASRConfiguration = FluidAudioASRConfiguration()
+    ) -> SpeechProviderStorageState {
+        let descriptor = FluidAudioASRModelCatalog.descriptor(for: model)
+        let directory = modelDirectory(for: model, configuration: configuration)
+        let availability = self.availability(for: model, configuration: configuration)
+        let bytesOnDisk = directoryDiskUsageBytes(at: directory)
+
+        if availability == .available && !containsPartialDownloadFiles(at: directory) {
+            return .installed(
+                bytesOnDisk: bytesOnDisk,
+                directoryURL: FileManager.default.fileExists(atPath: directory.path) ? directory : nil
+            )
+        }
+
+        if bytesOnDisk > 0 {
+            return .partial(
+                bytesOnDisk: bytesOnDisk,
+                approximateTotalBytes: descriptor.approximateSizeBytes,
+                directoryURL: directory
+            )
+        }
+
+        return .notInstalled(approximateBytes: descriptor.approximateSizeBytes)
+    }
+
     public nonisolated static func modelOption(
         for model: FluidAudioASRModelID,
         configuration: FluidAudioASRConfiguration = FluidAudioASRConfiguration()
@@ -271,7 +349,11 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
         guard availability.shouldDisplayModelOption else {
             return nil
         }
-        return FluidAudioASRModelCatalog.descriptor(for: model).option(availability: availability)
+        let storageState = self.storageState(for: model, configuration: configuration)
+        return FluidAudioASRModelCatalog.descriptor(for: model).option(
+            availability: availability,
+            storageState: storageState
+        )
     }
 
     public nonisolated static func modelOptions(
@@ -356,6 +438,56 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
             throw CancellationError()
         } catch {
             throw Self.mapInstallError(error)
+        }
+    }
+
+    /// Downloads (or resumes downloading) the cached CoreML assets for `model` on disk
+    /// without loading it into memory or displacing the currently active model.
+    public func install(
+        model: FluidAudioASRModelID,
+        configuration: FluidAudioASRConfiguration? = nil,
+        onProgress: @escaping @Sendable (FluidAudioASRInstallProgress) -> Void = { _ in }
+    ) async throws {
+        let effectiveConfig = configuration ?? defaultConfiguration
+        if Self.storageState(for: model, configuration: effectiveConfig).isInstalled {
+            onProgress(FluidAudioASRInstallProgress(fractionCompleted: 1, phase: .finished(model)))
+            return
+        }
+
+        onProgress(FluidAudioASRInstallProgress(fractionCompleted: 0, phase: .starting(model)))
+        do {
+            try Task.checkCancellation()
+            try await backendFactory.install(
+                model: model,
+                configuration: effectiveConfig,
+                onProgress: onProgress
+            )
+            try Task.checkCancellation()
+            onProgress(FluidAudioASRInstallProgress(fractionCompleted: 1, phase: .finished(model)))
+        } catch let error as FluidAudioASREngineError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw Self.mapInstallError(error)
+        }
+    }
+
+    /// Removes any downloaded or partial cached assets for `model` from disk.
+    /// Unloads the model first if it is currently active.
+    public func deleteCachedModel(
+        _ model: FluidAudioASRModelID,
+        configuration: FluidAudioASRConfiguration? = nil
+    ) async throws {
+        let effectiveConfig = configuration ?? defaultConfiguration
+        if loadedInfo?.modelID == model {
+            await unload()
+        }
+
+        let directory = Self.modelDirectory(for: model, configuration: effectiveConfig)
+        let fileManager = FileManager.default
+        if fileManager.fileExists(atPath: directory.path) {
+            try fileManager.removeItem(at: directory)
         }
     }
 
@@ -860,14 +992,195 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
         requiredFiles: Set<String>
     ) -> Bool {
         let fm = FileManager.default
+        guard !containsPartialDownloadFiles(at: directory) else {
+            return false
+        }
         return requiredFiles.allSatisfy { file in
             let path = directory.appendingPathComponent(file)
-            guard fm.fileExists(atPath: path.path) else { return false }
-            if file.hasSuffix(".mlmodelc") {
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: path.path, isDirectory: &isDirectory) else { return false }
+            if file.hasSuffix(".mlmodelc") && isDirectory.boolValue {
                 return fm.fileExists(atPath: path.appendingPathComponent("coremldata.bin").path)
             }
             return true
         }
+    }
+
+    internal nonisolated static func containsPartialDownloadFiles(at directory: URL) -> Bool {
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return false
+        }
+        guard let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: []
+        ) else {
+            return false
+        }
+        for case let fileURL as URL in enumerator {
+            if fileURL.pathExtension == "partial" {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal nonisolated static func directoryDiskUsageBytes(at directory: URL) -> Int64 {
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: directory.path, isDirectory: &isDirectory) else {
+            return 0
+        }
+        if !isDirectory.boolValue {
+            let values = try? directory.resourceValues(forKeys: [.fileSizeKey])
+            return Int64(values?.fileSize ?? 0)
+        }
+        guard let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: []
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true,
+                  let size = values.fileSize else {
+                continue
+            }
+            total += Int64(size)
+        }
+        return total
+    }
+
+    internal nonisolated static func downloadAssets(
+        for model: FluidAudioASRModelID,
+        configuration: FluidAudioASRConfiguration,
+        fractionScale: Double = 2.0,
+        onProgress: @escaping @Sendable (FluidAudioASRInstallProgress) -> Void
+    ) async throws {
+        #if !arch(arm64)
+        throw FluidAudioASREngineError.unavailable(
+            .unavailable(.deviceNotEligible),
+            detail: "FluidAudio CoreML ASR models require Apple Silicon (arm64)."
+        )
+        #else
+        let forwardProgress: @Sendable (DownloadProgress) -> Void = { progress in
+            let mapped = FluidAudioASRInstallDiagnostics.mapProgress(progress)
+            let scaledFraction: Double
+            switch mapped.phase {
+            case .downloading:
+                scaledFraction = min(1.0, max(0.0, mapped.fractionCompleted * fractionScale))
+            default:
+                scaledFraction = mapped.fractionCompleted
+            }
+            onProgress(FluidAudioASRInstallProgress(
+                fractionCompleted: scaledFraction,
+                phase: mapped.phase
+            ))
+        }
+
+        switch model {
+        case .parakeetTDTv3:
+            let targetDir = resolvedParakeetTDTDirectory(version: .v3, configuration: configuration)
+            let parentDir = targetDir.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            try await ModelHub.download(
+                .parakeetV3,
+                to: parentDir,
+                variant: configuration.encoderPrecision.rawValue,
+                additionalModelNames: [ModelNames.ASR.vocabularyFile],
+                progressHandler: forwardProgress
+            )
+        case .parakeetTDTv2:
+            let targetDir = resolvedParakeetTDTDirectory(version: .v2, configuration: configuration)
+            let parentDir = targetDir.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            try await ModelHub.download(
+                .parakeetV2,
+                to: parentDir,
+                additionalModelNames: [ModelNames.ASR.vocabularyFile],
+                progressHandler: forwardProgress
+            )
+        case .parakeetEOU:
+            let modelsRoot = resolvedParakeetEOURootDirectory(configuration: configuration)
+            try FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
+            let repo: Repo
+            switch configuration.eouChunkSize {
+            case .ms160:
+                repo = .parakeetEou160
+            case .ms320:
+                repo = .parakeetEou320
+            case .ms1280:
+                repo = .parakeetEou1280
+            }
+            try await ModelHub.download(
+                repo,
+                to: modelsRoot,
+                progressHandler: forwardProgress
+            )
+        case .nemotronUnified:
+            let modelsRoot = resolvedNemotronUnifiedRootDirectory(configuration: configuration)
+            try FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
+            let family = UnifiedModelFamily.nemotronMultilingual(.auto)
+            let variant = configuration.unifiedEncoderPrecision == .fp16 ? "offline-fp16" : "offline"
+            let requiredFiles: Set<String> = [
+                family.offlineEncoderFile(precision: configuration.unifiedEncoderPrecision),
+                family.decoderFile,
+                family.jointDecisionFile,
+                family.vocab
+            ]
+            try await ModelHub.download(
+                .nemotronUnified,
+                to: modelsRoot,
+                variant: variant,
+                additionalModelNames: requiredFiles,
+                progressHandler: forwardProgress
+            )
+        case .nemotronTranscribeLite:
+            guard #available(macOS 15.0, iOS 18.0, *) else {
+                throw FluidAudioASREngineError.unavailable(
+                    .unavailable(.operatingSystemUnavailable),
+                    detail: "Nemotron 3.5 Transcribe Lite requires macOS 15 / iOS 18 or newer."
+                )
+            }
+            let modelsRoot = resolvedNemotronTranscribeLiteRootDirectory(configuration: configuration)
+            try FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
+            try await ModelHub.download(
+                .nemotron35TranscribeLite,
+                to: modelsRoot,
+                progressHandler: forwardProgress
+            )
+        case .cohereTranscribe2Nano:
+            let modelsRoot = resolvedCohereRootDirectory(configuration: configuration)
+            try FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
+            try await ModelHub.download(
+                CohereAsrConfig.Model.transcribe2Nano.repo,
+                to: modelsRoot,
+                progressHandler: forwardProgress
+            )
+        case .cohereTranscribe2:
+            let modelsRoot = resolvedCohereRootDirectory(configuration: configuration)
+            try FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
+            try await ModelHub.download(
+                CohereAsrConfig.Model.transcribe2.repo,
+                to: modelsRoot,
+                progressHandler: forwardProgress
+            )
+        case .senseVoice:
+            let modelsRoot = resolvedSenseVoiceRootDirectory(configuration: configuration)
+            try FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
+            try await ModelHub.download(
+                .senseVoiceSmall,
+                to: modelsRoot,
+                variant: configuration.senseVoicePrecision.rawValue,
+                progressHandler: forwardProgress
+            )
+        }
+        #endif
     }
 
     internal nonisolated static func resolvedFluidAudioDefaultModelsRoot() -> URL {
@@ -1008,6 +1321,19 @@ private struct LiveFluidAudioASRBackendFactory: FluidAudioASRBackendFactory {
         }
         #endif
     }
+
+    func install(
+        model: FluidAudioASRModelID,
+        configuration: FluidAudioASRConfiguration,
+        onProgress: @escaping @Sendable (FluidAudioASRInstallProgress) -> Void
+    ) async throws {
+        try await FluidAudioASREngine.downloadAssets(
+            for: model,
+            configuration: configuration,
+            fractionScale: 2.0,
+            onProgress: onProgress
+        )
+    }
 }
 
 @available(macOS 14.0, iOS 17.0, *)
@@ -1051,27 +1377,32 @@ private actor ParakeetTDTBackend: FluidAudioASRLoadedBackend {
         mlConfig.computeUnits = configuration.computeUnits
 
         let models: AsrModels
-        if exists {
-            models = try await AsrModels.load(
-                from: targetDir,
-                configuration: mlConfig,
-                version: version,
-                encoderPrecision: configuration.encoderPrecision,
-                progressHandler: { progress in
-                    onProgress(FluidAudioASRInstallDiagnostics.mapProgress(progress))
-                }
-            )
-        } else {
-            models = try await AsrModels.downloadAndLoad(
-                to: targetDir,
-                configuration: mlConfig,
-                version: version,
-                encoderPrecision: configuration.encoderPrecision,
-                progressHandler: { progress in
-                    onProgress(FluidAudioASRInstallDiagnostics.mapProgress(progress))
-                }
+        if !exists {
+            try await FluidAudioASREngine.downloadAssets(
+                for: modelID,
+                configuration: configuration,
+                fractionScale: 1.0,
+                onProgress: onProgress
             )
         }
+        onProgress(FluidAudioASRInstallProgress(
+            fractionCompleted: 0.55,
+            phase: .compiling(modelName: "Parakeet TDT")
+        ))
+        models = try await AsrModels.load(
+            from: targetDir,
+            configuration: mlConfig,
+            version: version,
+            encoderPrecision: configuration.encoderPrecision,
+            progressHandler: { progress in
+                let mapped = FluidAudioASRInstallDiagnostics.mapProgress(progress)
+                let monotonicFraction = max(0.55, mapped.fractionCompleted)
+                onProgress(FluidAudioASRInstallProgress(
+                    fractionCompleted: monotonicFraction,
+                    phase: mapped.phase
+                ))
+            }
+        )
 
         let asrConfig = ASRConfig(
             sampleRate: 16_000,
@@ -1250,18 +1581,32 @@ private actor ParakeetEOUBackend: FluidAudioASRLoadedBackend {
     ) async throws -> ParakeetEOUBackend {
         let modelsRoot = FluidAudioASREngine.resolvedParakeetEOURootDirectory(configuration: configuration)
         let modelDir = FluidAudioASREngine.resolvedParakeetEOUModelDirectory(configuration: configuration)
-        let exists = ModelNames.ParakeetEOU.requiredModels.allSatisfy { file in
-            FileManager.default.fileExists(atPath: modelDir.appendingPathComponent(file).path)
-        }
+        let exists = FluidAudioASREngine.modelArtifactsComplete(
+            at: modelDir,
+            requiredFiles: ModelNames.ParakeetEOU.requiredModels
+        )
         if !exists && !installIfNeeded {
             throw FluidAudioASREngineError.modelAssetsMissing(
                 "Parakeet EOU assets are not downloaded at \(modelDir.path)."
             )
         }
 
+        if !exists {
+            try await FluidAudioASREngine.downloadAssets(
+                for: .parakeetEOU,
+                configuration: configuration,
+                fractionScale: 1.0,
+                onProgress: onProgress
+            )
+        }
+
         let mlConfig = MLModelConfiguration()
         mlConfig.computeUnits = configuration.computeUnits
 
+        onProgress(FluidAudioASRInstallProgress(
+            fractionCompleted: 0.6,
+            phase: .compiling(modelName: "Parakeet EOU 120M")
+        ))
         let manager = StreamingEouAsrManager(
             configuration: mlConfig,
             chunkSize: configuration.eouChunkSize,
@@ -1271,7 +1616,11 @@ private actor ParakeetEOUBackend: FluidAudioASRLoadedBackend {
             to: modelsRoot,
             configuration: mlConfig,
             progressHandler: { progress in
-                onProgress(FluidAudioASRInstallDiagnostics.mapProgress(progress))
+                let mapped = FluidAudioASRInstallDiagnostics.mapProgress(progress)
+                onProgress(FluidAudioASRInstallProgress(
+                    fractionCompleted: max(0.6, mapped.fractionCompleted),
+                    phase: mapped.phase
+                ))
             }
         )
         return ParakeetEOUBackend(manager: manager)
@@ -1496,7 +1845,6 @@ private actor NemotronUnifiedBackend: FluidAudioASRLoadedBackend {
         onProgress: @escaping @Sendable (FluidAudioASRInstallProgress) -> Void
     ) async throws -> NemotronUnifiedBackend {
         let family = UnifiedModelFamily.nemotronMultilingual(.auto)
-        let modelsRoot = FluidAudioASREngine.resolvedNemotronUnifiedRootDirectory(configuration: configuration)
         let modelDir = FluidAudioASREngine.resolvedNemotronUnifiedModelDirectory(configuration: configuration)
         let requiredFiles: Set<String> = [
             family.offlineEncoderFile(precision: configuration.unifiedEncoderPrecision),
@@ -1519,17 +1867,19 @@ private actor NemotronUnifiedBackend: FluidAudioASRLoadedBackend {
             config: UnifiedConfig(family: family),
             encoderPrecision: configuration.unifiedEncoderPrecision
         )
-        if exists {
-            try await manager.loadModels(from: modelDir)
-        } else {
-            try await manager.loadModels(
-                to: modelsRoot,
-                configuration: mlConfig,
-                progressHandler: { progress in
-                    onProgress(FluidAudioASRInstallDiagnostics.mapProgress(progress))
-                }
+        if !exists {
+            try await FluidAudioASREngine.downloadAssets(
+                for: .nemotronUnified,
+                configuration: configuration,
+                fractionScale: 1.0,
+                onProgress: onProgress
             )
         }
+        onProgress(FluidAudioASRInstallProgress(
+            fractionCompleted: 0.6,
+            phase: .compiling(modelName: "Nemotron Unified")
+        ))
+        try await manager.loadModels(from: modelDir)
         return NemotronUnifiedBackend(manager: manager)
     }
 
@@ -1639,7 +1989,6 @@ private actor SenseVoiceBackend: FluidAudioASRLoadedBackend {
         installIfNeeded: Bool,
         onProgress: @escaping @Sendable (FluidAudioASRInstallProgress) -> Void
     ) async throws -> SenseVoiceBackend {
-        let modelsRoot = FluidAudioASREngine.resolvedSenseVoiceRootDirectory(configuration: configuration)
         let modelDir = FluidAudioASREngine.resolvedSenseVoiceModelDirectory(configuration: configuration)
         let exists = SenseVoiceModels.modelsExist(at: modelDir, precision: configuration.senseVoicePrecision)
         if !exists && !installIfNeeded {
@@ -1648,28 +1997,19 @@ private actor SenseVoiceBackend: FluidAudioASRLoadedBackend {
             )
         }
 
-        let models: SenseVoiceModels
-        if exists {
-            models = try SenseVoiceModels.load(from: modelDir, precision: configuration.senseVoicePrecision)
-        } else if configuration.modelsDirectory != nil {
-            try FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
-            try await ModelHub.download(
-                .senseVoiceSmall,
-                to: modelsRoot,
-                variant: configuration.senseVoicePrecision.rawValue,
-                progressHandler: { progress in
-                    onProgress(FluidAudioASRInstallDiagnostics.mapProgress(progress))
-                }
-            )
-            models = try SenseVoiceModels.load(from: modelDir, precision: configuration.senseVoicePrecision)
-        } else {
-            models = try await SenseVoiceModels.downloadAndLoad(
-                precision: configuration.senseVoicePrecision,
-                progressHandler: { progress in
-                    onProgress(FluidAudioASRInstallDiagnostics.mapProgress(progress))
-                }
+        if !exists {
+            try await FluidAudioASREngine.downloadAssets(
+                for: .senseVoice,
+                configuration: configuration,
+                fractionScale: 1.0,
+                onProgress: onProgress
             )
         }
+        onProgress(FluidAudioASRInstallProgress(
+            fractionCompleted: 0.6,
+            phase: .compiling(modelName: "SenseVoice Small")
+        ))
+        let models = try SenseVoiceModels.load(from: modelDir, precision: configuration.senseVoicePrecision)
 
         return SenseVoiceBackend(manager: SenseVoiceManager(models: models))
     }
@@ -1791,7 +2131,6 @@ private actor CohereTranscribeBackend: FluidAudioASRLoadedBackend {
         installIfNeeded: Bool,
         onProgress: @escaping @Sendable (FluidAudioASRInstallProgress) -> Void
     ) async throws -> CohereTranscribeBackend {
-        let modelsRoot = FluidAudioASREngine.resolvedCohereRootDirectory(configuration: configuration)
         let modelDir = FluidAudioASREngine.resolvedCohereModelDirectory(
             model: cohereModel,
             configuration: configuration
@@ -1807,16 +2146,18 @@ private actor CohereTranscribeBackend: FluidAudioASRLoadedBackend {
         }
 
         if !exists {
-            try FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
-            try await ModelHub.download(
-                cohereModel.repo,
-                to: modelsRoot,
-                progressHandler: { progress in
-                    onProgress(FluidAudioASRInstallDiagnostics.mapProgress(progress))
-                }
+            try await FluidAudioASREngine.downloadAssets(
+                for: modelID,
+                configuration: configuration,
+                fractionScale: 1.0,
+                onProgress: onProgress
             )
         }
 
+        onProgress(FluidAudioASRInstallProgress(
+            fractionCompleted: 0.6,
+            phase: .compiling(modelName: FluidAudioASRModelCatalog.descriptor(for: modelID).displayName)
+        ))
         // Leave computeUnits nil so FluidAudio uses its memory-safe ANE defaults
         // (.cpuAndNeuralEngine) rather than placing the large Conformer encoder on GPU.
         let loadedModels = try await CoherePipeline.loadModels(
@@ -1940,7 +2281,6 @@ private actor NemotronTranscribeLiteBackend: FluidAudioASRLoadedBackend {
             )
         }
 
-        let modelsRoot = FluidAudioASREngine.resolvedNemotronTranscribeLiteRootDirectory(configuration: configuration)
         let modelDir = FluidAudioASREngine.resolvedNemotronTranscribeLiteModelDirectory(configuration: configuration)
         let exists = FluidAudioASREngine.modelArtifactsComplete(
             at: modelDir,
@@ -1957,27 +2297,19 @@ private actor NemotronTranscribeLiteBackend: FluidAudioASRLoadedBackend {
             ? .cpuAndGPU
             : configuration.computeUnits
 
-        let models: NemotronTranscribeLiteModels
-        if exists {
-            models = try NemotronTranscribeLiteModels.load(from: modelDir, computeUnits: computeUnits)
-        } else if configuration.modelsDirectory != nil {
-            try FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
-            try await ModelHub.download(
-                .nemotron35TranscribeLite,
-                to: modelsRoot,
-                progressHandler: { progress in
-                    onProgress(FluidAudioASRInstallDiagnostics.mapProgress(progress))
-                }
-            )
-            models = try NemotronTranscribeLiteModels.load(from: modelDir, computeUnits: computeUnits)
-        } else {
-            models = try await NemotronTranscribeLiteModels.downloadAndLoad(
-                computeUnits: computeUnits,
-                progressHandler: { progress in
-                    onProgress(FluidAudioASRInstallDiagnostics.mapProgress(progress))
-                }
+        if !exists {
+            try await FluidAudioASREngine.downloadAssets(
+                for: .nemotronTranscribeLite,
+                configuration: configuration,
+                fractionScale: 1.0,
+                onProgress: onProgress
             )
         }
+        onProgress(FluidAudioASRInstallProgress(
+            fractionCompleted: 0.6,
+            phase: .compiling(modelName: "Nemotron 3.5 Transcribe Lite")
+        ))
+        let models = try NemotronTranscribeLiteModels.load(from: modelDir, computeUnits: computeUnits)
 
         return NemotronTranscribeLiteBackend(manager: NemotronTranscribeLiteManager(models: models))
     }

@@ -48,6 +48,56 @@ final class CarbocationLocalSpeechTests: XCTestCase {
         XCTAssertEqual(customDir.lastPathComponent, "FluidAudioASRModels")
     }
 
+    func testCatalogModelsExposeReleaseDatesAndInstallProgressFormatsPhases() {
+        for descriptor in FluidAudioASRModelCatalog.all {
+            XCTAssertNotNil(descriptor.releaseDate, "Missing releaseDate for \(descriptor.displayName)")
+            XCTAssertFalse(descriptor.releaseDate?.isEmpty ?? true)
+            let option = descriptor.option(availability: .unavailable(.assetDownloadRequired))
+            XCTAssertEqual(option.releaseDate, descriptor.releaseDate)
+            XCTAssertEqual(option.approximateSizeBytes, descriptor.approximateSizeBytes)
+            XCTAssertEqual(option.storageState, .notInstalled(approximateBytes: descriptor.approximateSizeBytes))
+        }
+
+        for curated in CuratedSpeechModelCatalog.all {
+            XCTAssertNotNil(curated.releaseDate, "Missing releaseDate for \(curated.displayName)")
+            XCTAssertFalse(curated.releaseDate?.isEmpty ?? true)
+        }
+
+        let downloading = SpeechProviderInstallProgress(
+            selection: .fluidAudio(.cohereTranscribe2Nano),
+            displayName: "Cohere Transcribe 2 Nano (CoreML)",
+            fractionCompleted: 0.42,
+            phase: .downloading(completedFiles: 3, totalFiles: 12)
+        )
+        XCTAssertEqual(downloading.percentCompleted, 42)
+        XCTAssertEqual(downloading.shortStatusDescription, "Downloading 3/12 files (42%)")
+
+        let compiling = SpeechProviderInstallProgress(
+            selection: .fluidAudio(.cohereTranscribe2Nano),
+            displayName: "Cohere Transcribe 2 Nano (CoreML)",
+            fractionCompleted: 0.75,
+            phase: .compiling(modelName: "Encoder.mlmodelc")
+        )
+        XCTAssertEqual(compiling.shortStatusDescription, "Compiling Encoder (75%)")
+
+        let partial = SpeechProviderStorageState.partial(
+            bytesOnDisk: 128_000_000,
+            approximateTotalBytes: 600_000_000,
+            directoryURL: URL(fileURLWithPath: "/tmp/model")
+        )
+        XCTAssertTrue(partial.isPartial)
+        XCTAssertFalse(partial.isInstalled)
+        XCTAssertEqual(partial.bytesOnDisk, 128_000_000)
+
+        let installed = SpeechProviderStorageState.installed(
+            bytesOnDisk: 612_000_000,
+            directoryURL: URL(fileURLWithPath: "/tmp/model")
+        )
+        XCTAssertTrue(installed.isInstalled)
+        XCTAssertFalse(installed.isPartial)
+        XCTAssertEqual(installed.bytesOnDisk, 612_000_000)
+    }
+
     func testPipelineSelectionStorageRoundTripsTranscriptionAndDiarization() throws {
         let id = UUID()
         let selection = SpeechPipelineSelection(

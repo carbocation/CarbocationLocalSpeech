@@ -144,6 +144,12 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
         FluidAudioASREngine.modelOptions(configuration: configuration)
     }
 
+    public nonisolated static func fluidAudioModelsDirectory(
+        configuration: FluidAudioASRConfiguration = FluidAudioASRConfiguration()
+    ) -> URL {
+        FluidAudioASREngine.defaultModelsRootDirectory(configuration: configuration)
+    }
+
     public nonisolated static func providerModelOptions(
         locale: Locale,
         fluidAudioConfiguration: FluidAudioASRConfiguration = FluidAudioASRConfiguration()
@@ -229,7 +235,8 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
     public func load(
         selection: SpeechModelSelection,
         from library: SpeechModelLibrary,
-        options: SpeechLoadOptions = SpeechLoadOptions()
+        options: SpeechLoadOptions = SpeechLoadOptions(),
+        onProgress: (@Sendable (SpeechProviderInstallProgress) -> Void)? = nil
     ) async throws -> LocalSpeechLoadedModelInfo {
         switch selection {
         case .installed(let id):
@@ -238,6 +245,12 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
             guard let model else {
                 throw LocalSpeechEngineError.installedModelNotFound(id)
             }
+            onProgress?(SpeechProviderInstallProgress(
+                selection: selection,
+                displayName: model.displayName,
+                fractionCompleted: 0.2,
+                phase: .loading
+            ))
             await fluidAudioASREngine.unload()
             let loaded = try await whisperEngine.load(
                 model: model,
@@ -257,9 +270,21 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
                 capabilities: loaded.capabilities
             )
             loadedInfo = info
+            onProgress?(SpeechProviderInstallProgress(
+                selection: selection,
+                displayName: info.displayName,
+                fractionCompleted: 1,
+                phase: .finished
+            ))
             return info
         case .system(.appleSpeech):
             do {
+                onProgress?(SpeechProviderInstallProgress(
+                    selection: selection,
+                    displayName: AppleSpeechEngine.displayName,
+                    fractionCompleted: 0.25,
+                    phase: .loading
+                ))
                 try await appleSpeechEngine.prepare(
                     locale: options.locale,
                     installAssetsIfNeeded: options.installSystemAssetsIfNeeded
@@ -277,6 +302,12 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
                     capabilities: .appleSpeechDefault
                 )
                 loadedInfo = info
+                onProgress?(SpeechProviderInstallProgress(
+                    selection: selection,
+                    displayName: info.displayName,
+                    fractionCompleted: 1,
+                    phase: .finished
+                ))
                 return info
             } catch {
                 throw LocalSpeechEngineError.unavailableSystemModel(.appleSpeech)
@@ -290,7 +321,10 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
                 let loaded = try await fluidAudioASREngine.load(
                     model: id,
                     configuration: customConfiguration,
-                    installIfNeeded: options.installFluidAudioAssetsIfNeeded ?? options.installSystemAssetsIfNeeded
+                    installIfNeeded: options.installFluidAudioAssetsIfNeeded ?? options.installSystemAssetsIfNeeded,
+                    onProgress: { progress in
+                        onProgress?(progress.providerInstallProgress(model: id))
+                    }
                 )
                 let info = LocalSpeechLoadedModelInfo(
                     selection: selection,
@@ -300,10 +334,42 @@ public actor LocalSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
                 )
                 loadedInfo = info
                 return info
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 throw LocalSpeechEngineError.providerFailed(error.localizedDescription)
             }
         }
+    }
+
+    public func installFluidAudioModel(
+        _ model: FluidAudioASRModelID,
+        configuration: FluidAudioASRConfiguration? = nil,
+        onProgress: @escaping @Sendable (SpeechProviderInstallProgress) -> Void = { _ in }
+    ) async throws {
+        do {
+            try await fluidAudioASREngine.install(
+                model: model,
+                configuration: configuration,
+                onProgress: { progress in
+                    onProgress(progress.providerInstallProgress(model: model))
+                }
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw LocalSpeechEngineError.providerFailed(error.localizedDescription)
+        }
+    }
+
+    public func deleteFluidAudioModel(
+        _ model: FluidAudioASRModelID,
+        configuration: FluidAudioASRConfiguration? = nil
+    ) async throws {
+        if loadedInfo?.selection == .fluidAudio(model) {
+            loadedInfo = nil
+        }
+        try await fluidAudioASREngine.deleteCachedModel(model, configuration: configuration)
     }
 
     public func unload() async {

@@ -120,7 +120,8 @@ public actor AppleSpeechEngine: CarbocationLocalSpeech.SpeechTranscriber {
             subtitle: subtitle,
             systemImageName: "waveform.and.mic",
             capabilities: .appleSpeechDefault,
-            availability: availability
+            availability: availability,
+            storageState: .builtIn
         )
     }
 

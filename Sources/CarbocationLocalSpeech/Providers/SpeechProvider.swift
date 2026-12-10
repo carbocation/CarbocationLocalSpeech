@@ -310,12 +310,157 @@ public struct SpeechModelCapabilities: Codable, Hashable, Sendable {
     )
 }
 
+public struct SpeechProviderStorageState: Codable, Hashable, Sendable {
+    public enum Kind: String, Codable, Hashable, Sendable {
+        case builtIn
+        case installed
+        case partial
+        case notInstalled
+    }
+
+    public var kind: Kind
+    public var bytesOnDisk: Int64
+    public var approximateTotalBytes: Int64?
+    public var directoryPath: String?
+
+    public init(
+        kind: Kind,
+        bytesOnDisk: Int64 = 0,
+        approximateTotalBytes: Int64? = nil,
+        directoryPath: String? = nil
+    ) {
+        self.kind = kind
+        self.bytesOnDisk = max(0, bytesOnDisk)
+        self.approximateTotalBytes = approximateTotalBytes
+        self.directoryPath = directoryPath
+    }
+
+    public static let builtIn = SpeechProviderStorageState(kind: .builtIn)
+
+    public static func installed(
+        bytesOnDisk: Int64,
+        directoryURL: URL? = nil
+    ) -> SpeechProviderStorageState {
+        let clamped = max(0, bytesOnDisk)
+        return SpeechProviderStorageState(
+            kind: .installed,
+            bytesOnDisk: clamped,
+            approximateTotalBytes: clamped > 0 ? clamped : nil,
+            directoryPath: directoryURL?.path
+        )
+    }
+
+    public static func partial(
+        bytesOnDisk: Int64,
+        approximateTotalBytes: Int64?,
+        directoryURL: URL? = nil
+    ) -> SpeechProviderStorageState {
+        SpeechProviderStorageState(
+            kind: .partial,
+            bytesOnDisk: max(0, bytesOnDisk),
+            approximateTotalBytes: approximateTotalBytes,
+            directoryPath: directoryURL?.path
+        )
+    }
+
+    public static func notInstalled(
+        approximateBytes: Int64?
+    ) -> SpeechProviderStorageState {
+        SpeechProviderStorageState(
+            kind: .notInstalled,
+            bytesOnDisk: 0,
+            approximateTotalBytes: approximateBytes,
+            directoryPath: nil
+        )
+    }
+
+    public var isInstalled: Bool {
+        kind == .builtIn || kind == .installed
+    }
+
+    public var isPartial: Bool {
+        kind == .partial
+    }
+
+    public var directoryURL: URL? {
+        directoryPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+    }
+}
+
+public enum SpeechProviderInstallPhase: Hashable, Sendable {
+    case starting
+    case listing
+    case downloading(completedFiles: Int, totalFiles: Int)
+    case compiling(modelName: String)
+    case loading
+    case finished
+}
+
+public struct SpeechProviderInstallProgress: Hashable, Sendable {
+    public var selection: SpeechModelSelection?
+    public var displayName: String?
+    public var fractionCompleted: Double
+    public var phase: SpeechProviderInstallPhase
+    public var bytesCompleted: Int64?
+    public var totalBytes: Int64?
+
+    public init(
+        selection: SpeechModelSelection? = nil,
+        displayName: String? = nil,
+        fractionCompleted: Double,
+        phase: SpeechProviderInstallPhase,
+        bytesCompleted: Int64? = nil,
+        totalBytes: Int64? = nil
+    ) {
+        self.selection = selection
+        self.displayName = displayName
+        self.fractionCompleted = min(1, max(0, fractionCompleted))
+        self.phase = phase
+        self.bytesCompleted = bytesCompleted
+        self.totalBytes = totalBytes
+    }
+
+    public var percentCompleted: Int {
+        Int((fractionCompleted * 100).rounded())
+    }
+
+    public var shortStatusDescription: String {
+        switch phase {
+        case .starting:
+            return "Starting..."
+        case .listing:
+            return "Listing model files..."
+        case .downloading(let completedFiles, let totalFiles):
+            if totalFiles > 0 {
+                return "Downloading \(completedFiles)/\(totalFiles) files (\(percentCompleted)%)"
+            }
+            if fractionCompleted > 0 {
+                return "Downloading (\(percentCompleted)%)"
+            }
+            return "Preparing download..."
+        case .compiling(let modelName):
+            let cleaned = modelName
+                .replacingOccurrences(of: ".mlmodelc", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.isEmpty {
+                return "Compiling on ANE (\(percentCompleted)%)"
+            }
+            return "Compiling \(cleaned) (\(percentCompleted)%)"
+        case .loading:
+            return "Loading model..."
+        case .finished:
+            return "Ready"
+        }
+    }
+}
+
 public struct FluidAudioASRModelDescriptor: Identifiable, Hashable, Sendable {
     public var id: FluidAudioASRModelID
     public var displayName: String
     public var subtitle: String
     public var systemImageName: String
     public var approximateSizeBytes: Int64
+    public var releaseDate: String?
     public var capabilities: SpeechModelCapabilities
 
     public var selection: SpeechModelSelection {
@@ -328,6 +473,7 @@ public struct FluidAudioASRModelDescriptor: Identifiable, Hashable, Sendable {
         subtitle: String,
         systemImageName: String,
         approximateSizeBytes: Int64,
+        releaseDate: String? = nil,
         capabilities: SpeechModelCapabilities
     ) {
         self.id = id
@@ -335,17 +481,33 @@ public struct FluidAudioASRModelDescriptor: Identifiable, Hashable, Sendable {
         self.subtitle = subtitle
         self.systemImageName = systemImageName
         self.approximateSizeBytes = approximateSizeBytes
+        self.releaseDate = releaseDate
         self.capabilities = capabilities
     }
 
-    public func option(availability: SpeechProviderAvailability) -> SpeechSystemModelOption {
-        SpeechSystemModelOption(
+    public func option(
+        availability: SpeechProviderAvailability,
+        storageState: SpeechProviderStorageState? = nil
+    ) -> SpeechSystemModelOption {
+        let resolvedStorageState: SpeechProviderStorageState?
+        if let storageState {
+            resolvedStorageState = storageState
+        } else if availability == .unavailable(.assetDownloadRequired) {
+            resolvedStorageState = .notInstalled(approximateBytes: approximateSizeBytes)
+        } else {
+            resolvedStorageState = nil
+        }
+
+        return SpeechSystemModelOption(
             selection: selection,
             displayName: displayName,
             subtitle: subtitle,
             systemImageName: systemImageName,
             capabilities: capabilities,
-            availability: availability
+            availability: availability,
+            releaseDate: releaseDate,
+            approximateSizeBytes: approximateSizeBytes,
+            storageState: resolvedStorageState
         )
     }
 }
@@ -357,6 +519,7 @@ public enum FluidAudioASRModelCatalog {
         subtitle: "Apple Neural Engine, 25 European languages + English, word timestamps.",
         systemImageName: "cpu",
         approximateSizeBytes: 620_000_000,
+        releaseDate: "Aug 2025",
         capabilities: .fluidAudioParakeetTDTv3Default
     )
 
@@ -366,6 +529,7 @@ public enum FluidAudioASRModelCatalog {
         subtitle: "Apple Neural Engine, English-optimized, word timestamps.",
         systemImageName: "cpu",
         approximateSizeBytes: 620_000_000,
+        releaseDate: "May 2025",
         capabilities: .fluidAudioParakeetTDTv2Default
     )
 
@@ -375,6 +539,7 @@ public enum FluidAudioASRModelCatalog {
         subtitle: "Native low-latency English streaming with end-of-utterance detection.",
         systemImageName: "bolt.horizontal.circle",
         approximateSizeBytes: 250_000_000,
+        releaseDate: "Nov 2025",
         capabilities: .fluidAudioParakeetEOUDefault
     )
 
@@ -384,6 +549,7 @@ public enum FluidAudioASRModelCatalog {
         subtitle: "Apple Neural Engine FastConformer-RNNT, 25 European languages, word timestamps.",
         systemImageName: "cpu.fill",
         approximateSizeBytes: 620_000_000,
+        releaseDate: "Oct 2026",
         capabilities: .fluidAudioNemotronUnifiedDefault
     )
 
@@ -393,6 +559,7 @@ public enum FluidAudioASRModelCatalog {
         subtitle: "Fast 40 ms CTC word timestamps without the LLM (macOS 15+ / iOS 18+).",
         systemImageName: "bolt.fill",
         approximateSizeBytes: 1_300_000_000,
+        releaseDate: "Oct 2026",
         capabilities: .fluidAudioNemotronTranscribeLiteDefault
     )
 
@@ -402,6 +569,7 @@ public enum FluidAudioASRModelCatalog {
         subtitle: "Compact 450M ANE model (INT8/FP16), 14 languages, auto language detection.",
         systemImageName: "waveform.badge.magnifyingglass",
         approximateSizeBytes: 600_000_000,
+        releaseDate: "Dec 2026",
         capabilities: .fluidAudioCohereTranscribe2Default
     )
 
@@ -411,6 +579,7 @@ public enum FluidAudioASRModelCatalog {
         subtitle: "Full 2B FP16 ANE model, 14 languages, auto language detection.",
         systemImageName: "waveform.and.magnifyingglass",
         approximateSizeBytes: 4_200_000_000,
+        releaseDate: "Dec 2026",
         capabilities: .fluidAudioCohereTranscribe2Default
     )
 
@@ -420,6 +589,7 @@ public enum FluidAudioASRModelCatalog {
         subtitle: "Fast non-autoregressive ANE model for Mandarin, Cantonese, English, Japanese, and Korean.",
         systemImageName: "globe",
         approximateSizeBytes: 250_000_000,
+        releaseDate: "Jul 2024",
         capabilities: .fluidAudioSenseVoiceDefault
     )
 
@@ -463,6 +633,9 @@ public struct SpeechSystemModelOption: Identifiable, Hashable, Sendable {
     public var systemImageName: String
     public var capabilities: SpeechModelCapabilities
     public var availability: SpeechProviderAvailability
+    public var releaseDate: String?
+    public var approximateSizeBytes: Int64?
+    public var storageState: SpeechProviderStorageState?
 
     public var id: String {
         selection.storageValue
@@ -474,7 +647,10 @@ public struct SpeechSystemModelOption: Identifiable, Hashable, Sendable {
         subtitle: String,
         systemImageName: String,
         capabilities: SpeechModelCapabilities,
-        availability: SpeechProviderAvailability
+        availability: SpeechProviderAvailability,
+        releaseDate: String? = nil,
+        approximateSizeBytes: Int64? = nil,
+        storageState: SpeechProviderStorageState? = nil
     ) {
         self.selection = selection
         self.displayName = displayName
@@ -482,6 +658,9 @@ public struct SpeechSystemModelOption: Identifiable, Hashable, Sendable {
         self.systemImageName = systemImageName
         self.capabilities = capabilities
         self.availability = availability
+        self.releaseDate = releaseDate
+        self.approximateSizeBytes = approximateSizeBytes
+        self.storageState = storageState
     }
 }
 

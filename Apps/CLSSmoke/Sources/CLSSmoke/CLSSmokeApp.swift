@@ -18,6 +18,34 @@ private enum CLSSmokeConsoleDiagnostics {
     }
 }
 
+private final class CLSSmokeInstallProgressThrottler: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minimumInterval: TimeInterval
+    private var lastEmitDate = Date.distantPast
+    private var lastPhase: SpeechProviderInstallPhase?
+
+    init(minimumInterval: TimeInterval = 0.08) {
+        self.minimumInterval = minimumInterval
+    }
+
+    func shouldEmit(_ progress: SpeechProviderInstallProgress) -> Bool {
+        let now = Date()
+        lock.lock()
+        defer { lock.unlock() }
+
+        let phaseChanged = lastPhase != progress.phase
+        let isTerminal = progress.phase == .finished || progress.fractionCompleted >= 1.0 || progress.fractionCompleted <= 0.0
+        let intervalElapsed = now.timeIntervalSince(lastEmitDate) >= minimumInterval
+        guard phaseChanged || isTerminal || intervalElapsed else {
+            return false
+        }
+
+        lastPhase = progress.phase
+        lastEmitDate = now
+        return true
+    }
+}
+
 private final class CLSSmokeLiveDiagnosticsState {
     var eventDescriptions: [String] = []
     var eventCount = 0
@@ -245,6 +273,10 @@ private struct CLSSmokeRootView: View {
     @State private var microphoneStatus = MicrophonePermissionHelper.authorizationStatus()
     @State private var loadedInfo: LocalSpeechLoadedModelInfo?
     @State private var loadedStreamingDiarizerSelection: DiarizationModelSelection?
+    @State private var sidebarProviderInstall: SpeechProviderInstallProgress?
+    @State private var sidebarProviderInstallTask: Task<Void, Never>?
+    @State private var liveLoadProgress: SpeechProviderInstallProgress?
+    @State private var fileLoadProgress: SpeechProviderInstallProgress?
     @State private var statusMessage = "Select a provider, then start listening."
     @State private var statusTone = CLSSmokeStatusTone.secondary
     @State private var isStarting = false
@@ -325,6 +357,7 @@ private struct CLSSmokeRootView: View {
                 systemOptions = await LocalSpeechEngine.providerModelOptions(locale: .current)
             }
             .onDisappear {
+                cancelSidebarFluidAudioInstall(refreshAfter: false)
                 cancelFileTranscription(updateStatus: false)
                 stopListening()
                 cancelDeferredTranscriptDisplayRefresh()
@@ -440,15 +473,42 @@ private struct CLSSmokeRootView: View {
                 showsConfirmationFooter: false,
                 collapsesDiarizationDefaults: true,
                 systemOptions: systemOptions,
+                activeProviderInstall: effectiveSidebarProviderInstall,
+                fluidAudioModelsDirectory: LocalSpeechEngine.fluidAudioModelsDirectory(),
                 onSelectionConfirmed: { selection in
                     startListening(with: selection)
                 },
                 onLibraryChanged: { snapshot in
                     librarySnapshot = snapshot
+                },
+                onInstallProviderModel: { option in
+                    startSidebarFluidAudioInstall(for: option)
+                },
+                onCancelProviderModelInstall: { option in
+                    cancelProviderInstall(for: option)
+                },
+                onDeleteProviderModel: { option in
+                    try await deleteFluidAudioProviderModel(option)
+                },
+                onRefreshProviderModels: {
+                    await refreshProviderOptions()
                 }
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var effectiveSidebarProviderInstall: SpeechProviderInstallProgress? {
+        if let sidebarProviderInstall {
+            return sidebarProviderInstall
+        }
+        if let liveLoadProgress, case .fluidAudio = liveLoadProgress.selection {
+            return liveLoadProgress
+        }
+        if let fileLoadProgress, case .fluidAudio = fileLoadProgress.selection {
+            return fileLoadProgress
+        }
+        return nil
     }
 
     private var selectedProviderDisplayName: String? {
@@ -902,6 +962,10 @@ private struct CLSSmokeRootView: View {
                 }
             }
 
+            if let liveLoadProgress {
+                installProgressBar(liveLoadProgress)
+            }
+
             if isSelectedLiveInputUnavailable {
                 Text("System audio input requires macOS 15 or newer.")
                     .font(.caption)
@@ -1093,7 +1157,7 @@ private struct CLSSmokeRootView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 8) {
-                if isFileTranscribing {
+                if isFileTranscribing && fileLoadProgress == nil {
                     ProgressView()
                         .controlSize(.small)
                 }
@@ -1101,6 +1165,10 @@ private struct CLSSmokeRootView: View {
                     .font(.caption)
                     .foregroundStyle(fileStatusTone.color)
                     .lineLimit(2)
+            }
+
+            if let fileLoadProgress {
+                installProgressBar(fileLoadProgress)
             }
         }
         .padding(.horizontal, 20)
@@ -1154,16 +1222,30 @@ private struct CLSSmokeRootView: View {
             fileTranscriptResult(fileTranscript, analysisResult: fileAnalysisResult)
         } else if isFileTranscribing {
             VStack(spacing: 12) {
-                ProgressView()
-                    .controlSize(.regular)
-                Text("Transcribing \(selectedFileURL?.lastPathComponent ?? "file")...")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
-                Text(fileStatusMessage)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
+                if let fileLoadProgress {
+                    Text("Preparing \(fileLoadProgress.displayName ?? "speech model")...")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary)
+                    ProgressView(value: fileLoadProgress.fractionCompleted)
+                        .progressViewStyle(.linear)
+                        .frame(maxWidth: 300)
+                    Text(fileLoadProgress.shortStatusDescription)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                } else {
+                    ProgressView()
+                        .controlSize(.regular)
+                    Text("Transcribing \(selectedFileURL?.lastPathComponent ?? "file")...")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Text(fileStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(CLSSmokePlatformColor.textBackground)
@@ -1516,6 +1598,12 @@ private struct CLSSmokeRootView: View {
             return
         }
 
+        let stoppedSidebarInstall: Task<Void, Never>?
+        if sidebarProviderInstall?.selection == selection.transcription {
+            stoppedSidebarInstall = cancelSidebarFluidAudioInstall(refreshAfter: false)
+        } else {
+            stoppedSidebarInstall = nil
+        }
         let stoppedFileTask = cancelFileTranscription(updateStatus: false)
         let stoppedLiveTask = stopListening(updateStatus: false, unloadProvider: false)
 
@@ -1544,6 +1632,7 @@ private struct CLSSmokeRootView: View {
             : "Preparing selected provider..."
 
         transcriptionTask = Task {
+            await stoppedSidebarInstall?.value
             await stoppedFileTask?.value
             await stoppedLiveTask?.value
             guard !Task.isCancelled else { return }
@@ -1569,6 +1658,7 @@ private struct CLSSmokeRootView: View {
         task?.cancel()
         isStarting = false
         isListening = false
+        liveLoadProgress = nil
         activeListeningInput = nil
         activeRecordingURL = nil
         audioInputMonitorStore.reset()
@@ -1634,15 +1724,50 @@ private struct CLSSmokeRootView: View {
                 for: plan.transcription,
                 alreadyLoadedSelection: alreadyLoadedSelection
             )
-
-            let loaded = try await LocalSpeechEngine.shared.load(
-                selection: plan.transcription.selection,
-                from: library,
-                options: SpeechLoadOptions(
-                    locale: .current,
-                    installSystemAssetsIfNeeded: true
+            if alreadyLoadedSelection != plan.transcription.selection,
+               case .fluidAudio = plan.transcription.selection {
+                liveLoadProgress = SpeechProviderInstallProgress(
+                    selection: plan.transcription.selection,
+                    displayName: plan.transcription.displayName,
+                    fractionCompleted: 0,
+                    phase: .starting
                 )
-            )
+            }
+
+            let loadThrottler = CLSSmokeInstallProgressThrottler()
+            let loaded: LocalSpeechLoadedModelInfo
+            do {
+                loaded = try await LocalSpeechEngine.shared.load(
+                    selection: plan.transcription.selection,
+                    from: library,
+                    options: SpeechLoadOptions(
+                        locale: .current,
+                        installSystemAssetsIfNeeded: true
+                    ),
+                    onProgress: { progress in
+                        guard loadThrottler.shouldEmit(progress) else { return }
+                        Task { @MainActor in
+                            guard activeSessionID == id else { return }
+                            liveLoadProgress = progress
+                            statusMessage = Self.providerInstallStatusMessage(
+                                displayName: progress.displayName ?? plan.transcription.displayName,
+                                progress: progress
+                            )
+                        }
+                    }
+                )
+            } catch {
+                liveLoadProgress = nil
+                if case .fluidAudio = plan.transcription.selection {
+                    await refreshProviderOptions()
+                }
+                throw error
+            }
+
+            liveLoadProgress = nil
+            if case .fluidAudio = plan.transcription.selection {
+                await refreshProviderOptions()
+            }
 
             guard activeSessionID == id else { return }
             loadedInfo = loaded
@@ -1668,15 +1793,20 @@ private struct CLSSmokeRootView: View {
 
                 if !streamingDiarizerReady {
                     statusMessage = "Loading \(streamingPlan.displayName)..."
+                    let diarizationThrottler = CLSSmokeInstallProgressThrottler()
                     let streamingDiarizer = try await diarizationModelManager.installStreamingDiarizer(
                         selection: streamingSelection,
                         onProgress: { progress in
+                            let mapped = progress.providerInstallProgress(displayName: streamingPlan.displayName)
+                            guard diarizationThrottler.shouldEmit(mapped) else { return }
                             Task { @MainActor in
                                 guard activeSessionID == id else { return }
+                                liveLoadProgress = mapped
                                 statusMessage = "Installing \(streamingPlan.displayName): \(Self.formatDiarizationInstallProgress(progress))"
                             }
                         }
                     )
+                    liveLoadProgress = nil
                     guard activeSessionID == id else { return }
                     await LocalSpeechEngine.shared.registerStreamingDiarizer(streamingDiarizer)
                     loadedStreamingDiarizerSelection = streamingSelection
@@ -2006,6 +2136,12 @@ private struct CLSSmokeRootView: View {
         let diarizationOptions = selectedFileDiarizationOptions
 
         let wasLiveActive = isListening || isStarting
+        let stoppedSidebarInstall: Task<Void, Never>?
+        if sidebarProviderInstall?.selection == selectedPipelineSelection.transcription {
+            stoppedSidebarInstall = cancelSidebarFluidAudioInstall(refreshAfter: false)
+        } else {
+            stoppedSidebarInstall = nil
+        }
         let stoppedFileTask = cancelFileTranscription(updateStatus: false)
         let stoppedLiveTask = stopListening(updateStatus: false, unloadProvider: false)
         if wasLiveActive {
@@ -2024,6 +2160,7 @@ private struct CLSSmokeRootView: View {
         fileStatusMessage = "Preparing \(selectedFileURL.lastPathComponent)..."
 
         fileTranscriptionTask = Task {
+            await stoppedSidebarInstall?.value
             await stoppedFileTask?.value
             await stoppedLiveTask?.value
             guard !Task.isCancelled else { return }
@@ -2050,6 +2187,7 @@ private struct CLSSmokeRootView: View {
         fileTranscriptionTask?.cancel()
         fileTranscriptionTask = nil
         isFileTranscribing = false
+        fileLoadProgress = nil
 
         if updateStatus {
             fileStatusTone = .secondary
@@ -2110,15 +2248,50 @@ private struct CLSSmokeRootView: View {
                 for: plan.transcription,
                 alreadyLoadedSelection: alreadyLoadedSelection
             )
-
-            let loaded = try await LocalSpeechEngine.shared.load(
-                selection: plan.transcription.selection,
-                from: library,
-                options: SpeechLoadOptions(
-                    locale: .current,
-                    installSystemAssetsIfNeeded: true
+            if alreadyLoadedSelection != plan.transcription.selection,
+               case .fluidAudio = plan.transcription.selection {
+                fileLoadProgress = SpeechProviderInstallProgress(
+                    selection: plan.transcription.selection,
+                    displayName: plan.transcription.displayName,
+                    fractionCompleted: 0,
+                    phase: .starting
                 )
-            )
+            }
+
+            let loadThrottler = CLSSmokeInstallProgressThrottler()
+            let loaded: LocalSpeechLoadedModelInfo
+            do {
+                loaded = try await LocalSpeechEngine.shared.load(
+                    selection: plan.transcription.selection,
+                    from: library,
+                    options: SpeechLoadOptions(
+                        locale: .current,
+                        installSystemAssetsIfNeeded: true
+                    ),
+                    onProgress: { progress in
+                        guard loadThrottler.shouldEmit(progress) else { return }
+                        Task { @MainActor in
+                            guard activeFileTranscriptionID == id else { return }
+                            fileLoadProgress = progress
+                            fileStatusMessage = Self.providerInstallStatusMessage(
+                                displayName: progress.displayName ?? plan.transcription.displayName,
+                                progress: progress
+                            )
+                        }
+                    }
+                )
+            } catch {
+                fileLoadProgress = nil
+                if case .fluidAudio = plan.transcription.selection {
+                    await refreshProviderOptions()
+                }
+                throw error
+            }
+
+            fileLoadProgress = nil
+            if case .fluidAudio = plan.transcription.selection {
+                await refreshProviderOptions()
+            }
 
             guard activeFileTranscriptionID == id else { return }
             loadedInfo = loaded
@@ -2141,15 +2314,20 @@ private struct CLSSmokeRootView: View {
             if let filePlan = plan.fileDiarization,
                let fileSelection = plan.selection.diarization.file {
                 fileStatusMessage = "Installing \(filePlan.displayName)..."
+                let diarizationThrottler = CLSSmokeInstallProgressThrottler()
                 let diarizer = try await diarizationModelManager.installFileDiarizer(
                     selection: fileSelection,
                     onProgress: { progress in
+                        let mapped = progress.providerInstallProgress(displayName: filePlan.displayName)
+                        guard diarizationThrottler.shouldEmit(mapped) else { return }
                         Task { @MainActor in
                             guard activeFileTranscriptionID == id else { return }
+                            fileLoadProgress = mapped
                             fileStatusMessage = "Installing \(filePlan.displayName): \(Self.formatDiarizationInstallProgress(progress))"
                         }
                     }
                 )
+                fileLoadProgress = nil
                 await LocalSpeechEngine.shared.registerDiarizer(diarizer)
                 appendEvent(.diagnostic(TranscriptionDiagnostic(
                     source: "smoke.diarization",
@@ -2224,8 +2402,127 @@ private struct CLSSmokeRootView: View {
         fileTranscriptionTask = nil
         activeFileTranscriptionID = nil
         isFileTranscribing = false
+        fileLoadProgress = nil
         fileStatusMessage = message
         fileStatusTone = tone
+    }
+
+    private func installProgressBar(_ progress: SpeechProviderInstallProgress) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ProgressView(value: progress.fractionCompleted)
+                .progressViewStyle(.linear)
+            HStack(spacing: 8) {
+                Text(progress.shortStatusDescription)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Text("\(progress.percentCompleted)%")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func refreshProviderOptions() async {
+        systemOptions = await LocalSpeechEngine.providerModelOptions(locale: .current)
+    }
+
+    private func startSidebarFluidAudioInstall(for option: SpeechSystemModelOption) {
+        guard case .fluidAudio(let modelID) = option.selection else { return }
+        guard effectiveSidebarProviderInstall == nil else { return }
+
+        let initial = SpeechProviderInstallProgress(
+            selection: option.selection,
+            displayName: option.displayName,
+            fractionCompleted: 0,
+            phase: .starting
+        )
+        sidebarProviderInstall = initial
+        let throttler = CLSSmokeInstallProgressThrottler()
+
+        sidebarProviderInstallTask = Task {
+            do {
+                try await LocalSpeechEngine.shared.installFluidAudioModel(
+                    modelID,
+                    onProgress: { progress in
+                        guard throttler.shouldEmit(progress) else { return }
+                        Task { @MainActor in
+                            guard sidebarProviderInstall?.selection == option.selection else { return }
+                            sidebarProviderInstall = progress
+                        }
+                    }
+                )
+                sidebarProviderInstall = nil
+                sidebarProviderInstallTask = nil
+                await refreshProviderOptions()
+                if !isListening && !isStarting {
+                    statusTone = .secondary
+                    statusMessage = "Downloaded \(option.displayName)."
+                }
+            } catch is CancellationError {
+                sidebarProviderInstall = nil
+                sidebarProviderInstallTask = nil
+                await refreshProviderOptions()
+                if !isListening && !isStarting {
+                    statusTone = .secondary
+                    statusMessage = "Paused download for \(option.displayName). Partial files kept for resume."
+                }
+            } catch {
+                sidebarProviderInstall = nil
+                sidebarProviderInstallTask = nil
+                await refreshProviderOptions()
+                if !isListening && !isStarting {
+                    statusTone = .error
+                    statusMessage = "Failed to download \(option.displayName): \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func cancelProviderInstall(for option: SpeechSystemModelOption) {
+        if sidebarProviderInstall?.selection == option.selection {
+            cancelSidebarFluidAudioInstall(refreshAfter: true)
+            return
+        }
+        if liveLoadProgress?.selection == option.selection {
+            stopListening()
+            Task { await refreshProviderOptions() }
+            return
+        }
+        if fileLoadProgress?.selection == option.selection {
+            cancelFileTranscription()
+            Task { await refreshProviderOptions() }
+        }
+    }
+
+    @discardableResult
+    private func cancelSidebarFluidAudioInstall(refreshAfter: Bool) -> Task<Void, Never>? {
+        let task = sidebarProviderInstallTask
+        sidebarProviderInstallTask?.cancel()
+        sidebarProviderInstallTask = nil
+        sidebarProviderInstall = nil
+        if refreshAfter {
+            Task {
+                await task?.value
+                await refreshProviderOptions()
+            }
+        }
+        return task
+    }
+
+    private func deleteFluidAudioProviderModel(_ option: SpeechSystemModelOption) async throws {
+        guard case .fluidAudio(let modelID) = option.selection else { return }
+        if loadedInfo?.selection == option.selection {
+            if isListening || isStarting {
+                stopListening(updateStatus: true, unloadProvider: true)
+            } else {
+                loadedInfo = nil
+            }
+        }
+        try await LocalSpeechEngine.shared.deleteFluidAudioModel(modelID)
+        await refreshProviderOptions()
     }
 
     private func prepareFileTranscriptionExport(
@@ -2372,6 +2669,35 @@ private struct CLSSmokeRootView: View {
             return .lsEEND
         case .offline, nil:
             return nil
+        }
+    }
+
+    private static func providerInstallStatusMessage(
+        displayName: String,
+        progress: SpeechProviderInstallProgress
+    ) -> String {
+        switch progress.phase {
+        case .starting:
+            return "Preparing \(displayName)..."
+        case .listing:
+            return "Checking files for \(displayName)..."
+        case .downloading(let completedFiles, let totalFiles):
+            if totalFiles > 0 {
+                return "Downloading \(displayName) (\(completedFiles)/\(totalFiles) files, \(progress.percentCompleted)%)..."
+            }
+            return "Downloading \(displayName) (\(progress.percentCompleted)%)..."
+        case .compiling(let modelName):
+            let cleaned = modelName
+                .replacingOccurrences(of: ".mlmodelc", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.isEmpty {
+                return "Compiling \(displayName) on ANE (\(progress.percentCompleted)%)..."
+            }
+            return "Compiling \(cleaned) for \(displayName) (\(progress.percentCompleted)%)..."
+        case .loading:
+            return "Loading \(displayName)..."
+        case .finished:
+            return "\(displayName) ready."
         }
     }
 
@@ -2962,6 +3288,7 @@ private struct CLSSmokeRootView: View {
         audioInputMonitorStore.reset()
         isStarting = false
         isListening = false
+        liveLoadProgress = nil
         statusMessage = message
         statusTone = tone
     }

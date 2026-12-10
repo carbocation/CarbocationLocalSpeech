@@ -31,6 +31,12 @@ public struct SpeechModelLibraryPickerView: View {
     private let onImportRequested: (() -> Void)?
     private let onCustomURLRequested: (() -> Void)?
     private let onLibraryChanged: @MainActor (SpeechModelLibrarySnapshot) -> Void
+    private let activeProviderInstall: SpeechProviderInstallProgress?
+    private let fluidAudioModelsDirectory: URL?
+    private let onInstallProviderModel: ((SpeechSystemModelOption) -> Void)?
+    private let onCancelProviderModelInstall: ((SpeechSystemModelOption) -> Void)?
+    private let onDeleteProviderModel: (@MainActor (SpeechSystemModelOption) async throws -> Void)?
+    private let onRefreshProviderModels: (@MainActor () async -> Void)?
 
     @State private var librarySnapshot = SpeechModelLibrarySnapshot.empty
     @State private var activeDownload: SpeechModelLibraryDownload?
@@ -39,6 +45,7 @@ public struct SpeechModelLibraryPickerView: View {
     @State private var showImportModelImporter = false
     @State private var showDeleteConfirm: InstalledSpeechModel?
     @State private var showDeletePartialConfirm: PartialSpeechModelDownload?
+    @State private var showDeleteProviderConfirm: SpeechSystemModelOption?
 
     public init(
         library: SpeechModelLibrary,
@@ -53,12 +60,18 @@ public struct SpeechModelLibraryPickerView: View {
         curatedCatalog: [CuratedSpeechModel] = CuratedSpeechModelCatalog.all,
         labelPolicy: SpeechModelPickerLabelPolicy = .default,
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        activeProviderInstall: SpeechProviderInstallProgress? = nil,
+        fluidAudioModelsDirectory: URL? = nil,
         onSelectionConfirmed: @escaping @MainActor (SpeechModelSelection) -> Void = { _ in },
         onDeleteModel: (@MainActor (InstalledSpeechModel) async throws -> SpeechModelDeleteResult)? = nil,
         onDownloadCuratedModel: ((CuratedSpeechModel) -> Void)? = nil,
         onImportRequested: (() -> Void)? = nil,
         onCustomURLRequested: (() -> Void)? = nil,
-        onLibraryChanged: @escaping @MainActor (SpeechModelLibrarySnapshot) -> Void = { _ in }
+        onLibraryChanged: @escaping @MainActor (SpeechModelLibrarySnapshot) -> Void = { _ in },
+        onInstallProviderModel: ((SpeechSystemModelOption) -> Void)? = nil,
+        onCancelProviderModelInstall: ((SpeechSystemModelOption) -> Void)? = nil,
+        onDeleteProviderModel: (@MainActor (SpeechSystemModelOption) async throws -> Void)? = nil,
+        onRefreshProviderModels: (@MainActor () async -> Void)? = nil
     ) {
         self.library = library
         self._selectionStorageValue = selectionStorageValue
@@ -72,12 +85,18 @@ public struct SpeechModelLibraryPickerView: View {
         self.curatedCatalog = curatedCatalog
         self.labelPolicy = labelPolicy
         self.physicalMemoryBytes = physicalMemoryBytes
+        self.activeProviderInstall = activeProviderInstall
+        self.fluidAudioModelsDirectory = fluidAudioModelsDirectory
         self.onSelectionConfirmed = onSelectionConfirmed
         self.onDeleteModel = onDeleteModel
         self.onDownloadCuratedModel = onDownloadCuratedModel
         self.onImportRequested = onImportRequested
         self.onCustomURLRequested = onCustomURLRequested
         self.onLibraryChanged = onLibraryChanged
+        self.onInstallProviderModel = onInstallProviderModel
+        self.onCancelProviderModelInstall = onCancelProviderModelInstall
+        self.onDeleteProviderModel = onDeleteProviderModel
+        self.onRefreshProviderModels = onRefreshProviderModels
     }
 
     private var displayedSystemOptions: [SpeechSystemModelOption] {
@@ -219,6 +238,28 @@ public struct SpeechModelLibraryPickerView: View {
         } message: { partial in
             Text("This will delete the partial download for \(partial.displayName) and reclaim \(formatBytes(partial.bytesOnDisk)).")
         }
+        .alert(
+            showDeleteProviderConfirm?.storageState?.isPartial == true
+                ? "Delete partial download?"
+                : "Delete \(showDeleteProviderConfirm?.displayName ?? "model")?",
+            isPresented: Binding(
+                get: { showDeleteProviderConfirm != nil },
+                set: { if !$0 { showDeleteProviderConfirm = nil } }
+            ),
+            presenting: showDeleteProviderConfirm
+        ) { option in
+            Button("Delete", role: .destructive) {
+                deleteProviderModel(option)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { option in
+            let bytes = option.storageState?.bytesOnDisk ?? 0
+            if option.storageState?.isPartial == true {
+                Text("This will delete the partial download for \(option.displayName) and reclaim \(formatBytes(bytes)).")
+            } else {
+                Text("This will remove \(formatBytes(bytes)) from disk.")
+            }
+        }
     }
 
     private var header: some View {
@@ -247,9 +288,9 @@ public struct SpeechModelLibraryPickerView: View {
         case (false, true):
             return "System providers, installed Whisper models, curated downloads, Hugging Face URLs, HTTPS URLs, and local .bin imports."
         case (true, false):
-            return "Neural Engine models (Parakeet, Nemotron & SenseVoice), installed Whisper models, curated downloads, and local .bin imports."
+            return "Neural Engine models (Parakeet, Cohere, Nemotron & SenseVoice), installed Whisper models, curated downloads, and local .bin imports."
         case (false, false):
-            return "System providers, Neural Engine models (Parakeet, Nemotron & SenseVoice), installed Whisper models, and local .bin imports."
+            return "System providers, Neural Engine models (Parakeet, Cohere, Nemotron & SenseVoice), installed Whisper models, and local .bin imports."
         }
     }
 
@@ -265,16 +306,280 @@ public struct SpeechModelLibraryPickerView: View {
         }
     }
 
+    private var fluidAudioTotalDiskUsageBytes: Int64 {
+        displayedFluidAudioOptions.reduce(Int64(0)) { partial, option in
+            partial + (option.storageState?.bytesOnDisk ?? 0)
+        }
+    }
+
     @ViewBuilder
     private var fluidAudioProviderSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Neural Engine Models (FluidAudio)")
-                .font(.headline)
+            HStack(alignment: .firstTextBaseline) {
+                Text("Neural Engine Models (FluidAudio)")
+                    .font(.headline)
+                Spacer(minLength: 4)
+                if fluidAudioTotalDiskUsageBytes > 0 {
+                    Text("Total: \(formatBytes(fluidAudioTotalDiskUsageBytes))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
 
             ForEach(displayedFluidAudioOptions) { option in
-                systemProviderRow(option)
+                fluidAudioProviderRow(option)
+            }
+
+            if fluidAudioModelsDirectory != nil || onRefreshProviderModels != nil {
+                HStack(spacing: 8) {
+#if os(macOS)
+                    if let fluidAudioModelsDirectory {
+                        Button {
+                            revealFluidAudioFolder(fluidAudioModelsDirectory)
+                        } label: {
+                            Label("Reveal Folder", systemImage: "folder")
+                        }
+                        .controlSize(.small)
+                    }
+#endif
+                    Spacer()
+                    if let onRefreshProviderModels {
+                        Button {
+                            Task {
+                                await onRefreshProviderModels()
+                                notice = PickerNotice(message: "Neural Engine model cache refreshed.", tone: .secondary)
+                            }
+                        } label: {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.top, 2)
             }
         }
+    }
+
+    private func fluidAudioProviderRow(_ option: SpeechSystemModelOption) -> some View {
+        let isSelected = option.selection.storageValue == selectionStorageValue
+        let statusLabel = labelPolicy.systemProviderLabel(for: option)
+        let isInstallingThis = activeProviderInstall?.selection == option.selection
+        let isAnotherInstallRunning = activeProviderInstall != nil && !isInstallingThis
+        let storageState = option.storageState
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                selectionStorageValue = option.selection.storageValue
+            } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .padding(.top, 2)
+
+                    Image(systemName: option.systemImageName)
+                        .foregroundStyle(.tint)
+                        .frame(width: 18)
+                        .padding(.top, 2)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(option.displayName)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if statusLabel != nil || option.releaseDate != nil {
+                            HStack(spacing: 6) {
+                                if let statusLabel {
+                                    statusBadge(statusLabel)
+                                }
+                                if let releaseDate = option.releaseDate {
+                                    Text(releaseDate)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
+                        }
+
+                        Text(option.subtitle.isEmpty ? option.availability.displayMessage : option.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!option.availability.shouldOfferModelOption)
+
+            fluidAudioStorageStrip(
+                option: option,
+                storageState: storageState,
+                activeProgress: isInstallingThis ? activeProviderInstall : nil,
+                isAnotherInstallRunning: isAnotherInstallRunning
+            )
+            .padding(.leading, 36)
+        }
+        .padding(.vertical, 5)
+        .contextMenu {
+            if !isInstallingThis {
+                if let onInstallProviderModel {
+                    if storageState?.isPartial == true {
+                        Button {
+                            onInstallProviderModel(option)
+                        } label: {
+                            Label("Resume Download", systemImage: "arrow.down.circle")
+                        }
+                        .disabled(isAnotherInstallRunning)
+                    } else if storageState?.isInstalled != true {
+                        Button {
+                            onInstallProviderModel(option)
+                        } label: {
+                            Label("Download", systemImage: "arrow.down.circle")
+                        }
+                        .disabled(isAnotherInstallRunning)
+                    }
+                }
+#if os(macOS)
+                if let directoryURL = storageState?.directoryURL {
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([directoryURL])
+                    } label: {
+                        Label("Reveal in Finder", systemImage: "folder")
+                    }
+                }
+#endif
+                if onDeleteProviderModel != nil,
+                   let storageState,
+                   storageState.isInstalled || storageState.isPartial {
+                    Button(role: .destructive) {
+                        showDeleteProviderConfirm = option
+                    } label: {
+                        Label(storageState.isPartial ? "Delete Partial Download" : "Delete", systemImage: "trash")
+                    }
+                    .disabled(activeProviderInstall != nil)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func fluidAudioStorageStrip(
+        option: SpeechSystemModelOption,
+        storageState: SpeechProviderStorageState?,
+        activeProgress: SpeechProviderInstallProgress?,
+        isAnotherInstallRunning: Bool
+    ) -> some View {
+        if let activeProgress {
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: activeProgress.fractionCompleted)
+                    .progressViewStyle(.linear)
+                HStack(spacing: 6) {
+                    Text(activeProgress.shortStatusDescription)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    if let onCancelProviderModelInstall {
+                        Button("Cancel", role: .destructive) {
+                            onCancelProviderModelInstall(option)
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+        } else if let storageState {
+            switch storageState.kind {
+            case .builtIn:
+                EmptyView()
+            case .installed:
+                let bytesOnDisk = storageState.bytesOnDisk
+                HStack(spacing: 6) {
+                    Label(
+                        bytesOnDisk > 0 ? "Installed · \(formatBytes(bytesOnDisk))" : "Installed",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+                    .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if onDeleteProviderModel != nil {
+                        Button {
+                            showDeleteProviderConfirm = option
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Delete cached model")
+                        .disabled(isAnotherInstallRunning)
+                    }
+                }
+            case .partial:
+                HStack(spacing: 6) {
+                    Label(
+                        partialStorageSummary(
+                            bytesOnDisk: storageState.bytesOnDisk,
+                            approxTotal: storageState.approximateTotalBytes
+                        ),
+                        systemImage: "arrow.down.circle"
+                    )
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let onInstallProviderModel {
+                        Button("Resume") {
+                            onInstallProviderModel(option)
+                        }
+                        .controlSize(.small)
+                        .disabled(isAnotherInstallRunning)
+                    }
+                    if onDeleteProviderModel != nil {
+                        Button {
+                            showDeleteProviderConfirm = option
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Delete partial download")
+                        .disabled(isAnotherInstallRunning)
+                    }
+                }
+            case .notInstalled:
+                HStack(spacing: 6) {
+                    Text(storageState.approximateTotalBytes.map { "~\(formatBytes($0)) download" } ?? "Download required")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let onInstallProviderModel {
+                        Button("Download") {
+                            onInstallProviderModel(option)
+                        }
+                        .controlSize(.small)
+                        .disabled(isAnotherInstallRunning)
+                    }
+                }
+            }
+        } else if let approxBytes = option.approximateSizeBytes {
+            Text("~\(formatBytes(approxBytes))")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func partialStorageSummary(bytesOnDisk: Int64, approxTotal: Int64?) -> String {
+        if let approxTotal, approxTotal > 0 {
+            let pct = min(99, max(0, Int((Double(bytesOnDisk) / Double(approxTotal) * 100).rounded())))
+            return "Partial · \(formatBytes(bytesOnDisk)) (\(pct)%)"
+        }
+        return "Partial · \(formatBytes(bytesOnDisk))"
     }
 
     private func systemProviderRow(_ option: SpeechSystemModelOption) -> some View {
@@ -376,6 +681,9 @@ public struct SpeechModelLibraryPickerView: View {
             for: model,
             recommendedCuratedModels: recommendedCuratedModels
         )
+        let matchedReleaseDate = curatedCatalog.first {
+            SpeechModelPickerLabelPolicy.installedModel(model, matches: $0)
+        }?.releaseDate
 
         return Button {
             selectionStorageValue = selection.storageValue
@@ -404,6 +712,9 @@ public struct SpeechModelLibraryPickerView: View {
                         }
                         Text(formatBytes(model.totalSizeBytes))
                         Text(languageScopeLabel(model.languageScope))
+                        if let matchedReleaseDate {
+                            Text(matchedReleaseDate)
+                        }
                         if let repo = model.hfRepo {
                             Text(repo)
                                 .lineLimit(1)
@@ -512,25 +823,30 @@ public struct SpeechModelLibraryPickerView: View {
             SpeechModelPickerLabelPolicy.installedModel($0, matches: model)
         }
         let statusLabel = labelPolicy.curatedModelLabel(for: model)
+        let metadataParts: [String] = [
+            formatBytes(model.approxSizeBytes),
+            languageScopeLabel(model.languageScope),
+            "~\(model.recommendedRAMGB) GB RAM",
+            model.releaseDate
+        ].compactMap { $0 }
 
         return HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(model.displayName)
-                        .font(.body)
-                        .lineLimit(1)
-                    if let statusLabel {
-                        statusBadge(statusLabel)
-                    }
+                Text(model.displayName)
+                    .font(.body)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let statusLabel {
+                    statusBadge(statusLabel)
                 }
                 Text(model.subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
-                Text("\(formatBytes(model.approxSizeBytes)) - \(languageScopeLabel(model.languageScope)) - ~\(model.recommendedRAMGB) GB RAM")
+                Text(metadataParts.joined(separator: " · "))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
             }
 
             Spacer()
@@ -805,9 +1121,35 @@ public struct SpeechModelLibraryPickerView: View {
         }
     }
 
+    private func deleteProviderModel(_ option: SpeechSystemModelOption) {
+        guard let onDeleteProviderModel else { return }
+        let wasPartial = option.storageState?.isPartial == true
+        Task {
+            do {
+                try await onDeleteProviderModel(option)
+                notice = PickerNotice(
+                    message: wasPartial
+                        ? "Deleted partial download for \(option.displayName)."
+                        : "Deleted \(option.displayName).",
+                    tone: .positive
+                )
+            } catch {
+                notice = PickerNotice(
+                    message: "Failed to delete \(option.displayName): \(error.localizedDescription)",
+                    tone: .warning
+                )
+            }
+        }
+    }
+
 #if os(macOS)
     private func revealModelsFolder() {
         NSWorkspace.shared.activateFileViewerSelecting([library.root])
+    }
+
+    private func revealFluidAudioFolder(_ directory: URL) {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        NSWorkspace.shared.activateFileViewerSelecting([directory])
     }
 #endif
 

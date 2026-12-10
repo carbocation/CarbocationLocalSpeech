@@ -15,6 +15,7 @@ public struct CuratedSpeechModel: Identifiable, Hashable, Sendable {
     public var languageScope: SpeechLanguageScope
     public var approxSizeBytes: Int64
     public var recommendedRAMGB: Int
+    public var releaseDate: String?
     public var sourceURL: URL?
     public var hfRepo: String?
     public var hfFilename: String?
@@ -31,6 +32,7 @@ public struct CuratedSpeechModel: Identifiable, Hashable, Sendable {
         languageScope: SpeechLanguageScope,
         approxSizeBytes: Int64,
         recommendedRAMGB: Int,
+        releaseDate: String? = nil,
         sourceURL: URL? = nil,
         hfRepo: String? = nil,
         hfFilename: String? = nil,
@@ -46,6 +48,7 @@ public struct CuratedSpeechModel: Identifiable, Hashable, Sendable {
         self.languageScope = languageScope
         self.approxSizeBytes = approxSizeBytes
         self.recommendedRAMGB = recommendedRAMGB
+        self.releaseDate = releaseDate
         self.sourceURL = sourceURL
         self.hfRepo = hfRepo
         self.hfFilename = hfFilename
@@ -121,6 +124,7 @@ public enum CuratedSpeechModelCatalog {
             languageScope: .englishOnly,
             approxSizeBytes: 75_000_000,
             recommendedRAMGB: 4,
+            releaseDate: "Sep 2022",
             hfRepo: whisperCppRepo,
             hfFilename: "ggml-tiny.en.bin"
         ),
@@ -132,6 +136,7 @@ public enum CuratedSpeechModelCatalog {
             languageScope: .englishOnly,
             approxSizeBytes: 485_000_000,
             recommendedRAMGB: 8,
+            releaseDate: "Sep 2022",
             hfRepo: whisperCppRepo,
             hfFilename: "ggml-small.en.bin",
             recommendation: .bestLiveEnglish
@@ -144,6 +149,7 @@ public enum CuratedSpeechModelCatalog {
             languageScope: .englishOnly,
             approxSizeBytes: 264_477_561,
             recommendedRAMGB: 4,
+            releaseDate: "Sep 2022",
             hfRepo: whisperCppRepo,
             hfFilename: "ggml-small.en-q8_0.bin"
         ),
@@ -155,6 +161,7 @@ public enum CuratedSpeechModelCatalog {
             languageScope: .englishOnly,
             approxSizeBytes: 190_098_681,
             recommendedRAMGB: 4,
+            releaseDate: "Sep 2022",
             hfRepo: whisperCppRepo,
             hfFilename: "ggml-small.en-q5_1.bin"
         ),
@@ -166,6 +173,7 @@ public enum CuratedSpeechModelCatalog {
             languageScope: .multilingual,
             approxSizeBytes: 3_090_000_000,
             recommendedRAMGB: 16,
+            releaseDate: "Dec 2022",
             hfRepo: whisperCppRepo,
             hfFilename: "ggml-large-v2.bin",
             recommendation: .bestFile
@@ -178,6 +186,7 @@ public enum CuratedSpeechModelCatalog {
             languageScope: .multilingual,
             approxSizeBytes: 1_656_129_691,
             recommendedRAMGB: 12,
+            releaseDate: "Dec 2022",
             hfRepo: whisperCppRepo,
             hfFilename: "ggml-large-v2-q8_0.bin"
         ),
@@ -189,6 +198,7 @@ public enum CuratedSpeechModelCatalog {
             languageScope: .multilingual,
             approxSizeBytes: 1_080_732_091,
             recommendedRAMGB: 8,
+            releaseDate: "Dec 2022",
             hfRepo: whisperCppRepo,
             hfFilename: "ggml-large-v2-q5_0.bin"
         ),
@@ -200,6 +210,7 @@ public enum CuratedSpeechModelCatalog {
             languageScope: .multilingual,
             approxSizeBytes: 1_620_000_000,
             recommendedRAMGB: 16,
+            releaseDate: "Oct 2024",
             hfRepo: whisperCppRepo,
             hfFilename: "ggml-large-v3-turbo.bin",
             recommendation: .bestLiveMultilingual
@@ -212,6 +223,7 @@ public enum CuratedSpeechModelCatalog {
             languageScope: .multilingual,
             approxSizeBytes: 874_188_075,
             recommendedRAMGB: 8,
+            releaseDate: "Oct 2024",
             hfRepo: whisperCppRepo,
             hfFilename: "ggml-large-v3-turbo-q8_0.bin"
         ),
@@ -223,6 +235,7 @@ public enum CuratedSpeechModelCatalog {
             languageScope: .multilingual,
             approxSizeBytes: 574_041_195,
             recommendedRAMGB: 8,
+            releaseDate: "Oct 2024",
             hfRepo: whisperCppRepo,
             hfFilename: "ggml-large-v3-turbo-q5_0.bin"
         )

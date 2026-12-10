@@ -505,6 +505,109 @@ final class CarbocationFluidAudioASRRuntimeTests: XCTestCase {
         XCTAssertEqual(loadCountAfterSwitch, 2)
         XCTAssertEqual(unloadCountAfterSwitch, 1)
     }
+
+    func testStorageStateDetectsNotInstalledPartialAndInstalledDirectoriesAndDeletesCache() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cls-fluidaudio-storage-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let config = FluidAudioASRConfiguration(modelsDirectory: tempRoot)
+        let model: FluidAudioASRModelID = .cohereTranscribe2Nano
+        let descriptor = FluidAudioASRModelCatalog.descriptor(for: model)
+
+        // 1. Empty directory -> notInstalled
+        let emptyState = FluidAudioASREngine.storageState(for: model, configuration: config)
+        XCTAssertEqual(emptyState, .notInstalled(approximateBytes: descriptor.approximateSizeBytes))
+
+        // 2. Partial download (some files + a .partial file) -> partial, NOT available
+        let modelDir = FluidAudioASREngine.modelDirectory(for: model, configuration: config)
+        let encoderBundle = modelDir.appendingPathComponent("cohere_encoder.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: encoderBundle, withIntermediateDirectories: true)
+        try Data(repeating: 0xAB, count: 1_024).write(to: encoderBundle.appendingPathComponent("coremldata.bin"))
+        try Data(repeating: 0xCD, count: 4_096).write(to: encoderBundle.appendingPathComponent("weight.bin.partial"))
+
+        let partialState = FluidAudioASREngine.storageState(for: model, configuration: config)
+        XCTAssertTrue(partialState.isPartial)
+        XCTAssertFalse(partialState.isInstalled)
+        XCTAssertEqual(partialState.bytesOnDisk, 5_120)
+        XCTAssertEqual(partialState.directoryURL, modelDir)
+        XCTAssertEqual(
+            FluidAudioASREngine.availability(for: model, configuration: config),
+            .unavailable(.assetDownloadRequired)
+        )
+
+        // 3. Complete required files without .partial -> installed with exact bytes
+        try FileManager.default.removeItem(at: encoderBundle.appendingPathComponent("weight.bin.partial"))
+        var expectedBytes: Int64 = 0
+        for item in ModelNames.CohereTranscribe.requiredModels {
+            let itemURL = modelDir.appendingPathComponent(item)
+            if item.hasSuffix(".mlmodelc") {
+                try FileManager.default.createDirectory(at: itemURL, withIntermediateDirectories: true)
+                try Data(repeating: 0x01, count: 256).write(to: itemURL.appendingPathComponent("coremldata.bin"))
+                expectedBytes += 256
+            } else {
+                try FileManager.default.createDirectory(
+                    at: itemURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try Data(repeating: 0x02, count: 128).write(to: itemURL)
+                expectedBytes += 128
+            }
+        }
+        // Account for the initial coremldata.bin if encoderBundle wasn't overwritten by requiredModels
+        if !ModelNames.CohereTranscribe.requiredModels.contains("cohere_encoder.mlmodelc") {
+            expectedBytes += 1_024
+        }
+
+        let installedState = FluidAudioASREngine.storageState(for: model, configuration: config)
+        XCTAssertTrue(installedState.isInstalled)
+        XCTAssertEqual(installedState.bytesOnDisk, expectedBytes)
+        XCTAssertEqual(FluidAudioASREngine.availability(for: model, configuration: config), .available)
+
+        // 4. Deleting cached model removes directory and resets to notInstalled
+        let factory = MockFluidAudioASRBackendFactory()
+        let engine = FluidAudioASREngine(configuration: config, backendFactory: factory)
+        _ = try await engine.load(model: model, installIfNeeded: false)
+        let loadedBeforeDelete = await engine.currentModelInfo()
+        XCTAssertEqual(loadedBeforeDelete?.modelID, model)
+
+        try await engine.deleteCachedModel(model)
+        let loadedAfterDelete = await engine.currentModelInfo()
+        XCTAssertNil(loadedAfterDelete)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: modelDir.path))
+        XCTAssertEqual(
+            FluidAudioASREngine.storageState(for: model, configuration: config),
+            .notInstalled(approximateBytes: descriptor.approximateSizeBytes)
+        )
+    }
+
+    func testInstallEmitsProgressWithoutUnloadingCurrentlyActiveModel() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cls-fluidaudio-install-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let factory = MockFluidAudioASRBackendFactory()
+        let engine = FluidAudioASREngine(
+            configuration: FluidAudioASRConfiguration(modelsDirectory: tempRoot),
+            backendFactory: factory
+        )
+        _ = try await engine.load(model: .parakeetTDTv3, installIfNeeded: false)
+
+        let recorder = ProgressRecorder()
+        try await engine.install(model: .cohereTranscribe2Nano) { progress in
+            recorder.record(progress)
+        }
+
+        let activeInfo = await engine.currentModelInfo()
+        XCTAssertEqual(activeInfo?.modelID, .parakeetTDTv3)
+        let installCount = await factory.installCount
+        XCTAssertEqual(installCount, 1)
+        XCTAssertEqual(recorder.phases.first, .starting(.cohereTranscribe2Nano))
+        XCTAssertTrue(recorder.phases.contains(.downloading(completedFiles: 1, totalFiles: 2)))
+        XCTAssertEqual(recorder.phases.last, .finished(.cohereTranscribe2Nano))
+    }
 }
 
 private final class ProgressRecorder: @unchecked Sendable {
@@ -528,6 +631,7 @@ private actor MockFluidAudioASRBackendFactory: FluidAudioASRBackendFactory {
     private let nativeSession: (any FluidAudioNativeStreamingSession)?
     private(set) var loadCount = 0
     private(set) var unloadCount = 0
+    private(set) var installCount = 0
 
     init(nativeSession: (any FluidAudioNativeStreamingSession)? = nil) {
         self.nativeSession = nativeSession
@@ -539,6 +643,10 @@ private actor MockFluidAudioASRBackendFactory: FluidAudioASRBackendFactory {
 
     func incrementUnloadCount() {
         unloadCount += 1
+    }
+
+    func incrementInstallCount() {
+        installCount += 1
     }
 
     nonisolated func load(
@@ -556,6 +664,17 @@ private actor MockFluidAudioASRBackendFactory: FluidAudioASRBackendFactory {
                 await self?.incrementUnloadCount()
             }
         )
+    }
+
+    nonisolated func install(
+        model _: FluidAudioASRModelID,
+        configuration _: FluidAudioASRConfiguration,
+        onProgress: @escaping @Sendable (FluidAudioASRInstallProgress) -> Void
+    ) async throws {
+        await incrementInstallCount()
+        onProgress(FluidAudioASRInstallProgress(fractionCompleted: 0.0, phase: .listing))
+        onProgress(FluidAudioASRInstallProgress(fractionCompleted: 0.5, phase: .downloading(completedFiles: 1, totalFiles: 2)))
+        onProgress(FluidAudioASRInstallProgress(fractionCompleted: 1.0, phase: .downloading(completedFiles: 2, totalFiles: 2)))
     }
 }
 

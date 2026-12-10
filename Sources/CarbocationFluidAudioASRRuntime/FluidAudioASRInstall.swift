@@ -22,6 +22,38 @@ public struct FluidAudioASRInstallProgress: Hashable, Sendable {
         self.fractionCompleted = min(1, max(0, fractionCompleted))
         self.phase = phase
     }
+
+    public func providerInstallProgress(
+        model: FluidAudioASRModelID? = nil
+    ) -> SpeechProviderInstallProgress {
+        let resolvedModel: FluidAudioASRModelID?
+        let mappedPhase: SpeechProviderInstallPhase
+        switch phase {
+        case .starting(let phaseModel):
+            resolvedModel = model ?? phaseModel
+            mappedPhase = .starting
+        case .listing:
+            resolvedModel = model
+            mappedPhase = .listing
+        case .downloading(let completedFiles, let totalFiles):
+            resolvedModel = model
+            mappedPhase = .downloading(completedFiles: completedFiles, totalFiles: totalFiles)
+        case .compiling(let modelName):
+            resolvedModel = model
+            mappedPhase = .compiling(modelName: modelName)
+        case .finished(let phaseModel):
+            resolvedModel = model ?? phaseModel
+            mappedPhase = .finished
+        }
+
+        let descriptor = resolvedModel.map { FluidAudioASRModelCatalog.descriptor(for: $0) }
+        return SpeechProviderInstallProgress(
+            selection: resolvedModel.map { .fluidAudio($0) },
+            displayName: descriptor?.displayName,
+            fractionCompleted: fractionCompleted,
+            phase: mappedPhase
+        )
+    }
 }
 
 public enum FluidAudioASRMemoryPressurePolicy: String, Codable, Hashable, Sendable {

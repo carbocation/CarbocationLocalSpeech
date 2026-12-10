@@ -23,6 +23,12 @@ public struct SpeechPipelinePickerView: View {
     private let onImportRequested: (() -> Void)?
     private let onCustomURLRequested: (() -> Void)?
     private let onLibraryChanged: @MainActor (SpeechModelLibrarySnapshot) -> Void
+    private let activeProviderInstall: SpeechProviderInstallProgress?
+    private let fluidAudioModelsDirectory: URL?
+    private let onInstallProviderModel: ((SpeechSystemModelOption) -> Void)?
+    private let onCancelProviderModelInstall: ((SpeechSystemModelOption) -> Void)?
+    private let onDeleteProviderModel: (@MainActor (SpeechSystemModelOption) async throws -> Void)?
+    private let onRefreshProviderModels: (@MainActor () async -> Void)?
     @State private var isDiarizationExpanded: Bool
 
     public init(
@@ -40,12 +46,18 @@ public struct SpeechPipelinePickerView: View {
         diarizationOptions: [DiarizationModelOption] = DiarizationModelCatalog.all,
         labelPolicy: SpeechModelPickerLabelPolicy = .default,
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        activeProviderInstall: SpeechProviderInstallProgress? = nil,
+        fluidAudioModelsDirectory: URL? = nil,
         onSelectionConfirmed: @escaping @MainActor (SpeechPipelineSelection) -> Void = { _ in },
         onDeleteModel: (@MainActor (InstalledSpeechModel) async throws -> SpeechModelDeleteResult)? = nil,
         onDownloadCuratedModel: ((CuratedSpeechModel) -> Void)? = nil,
         onImportRequested: (() -> Void)? = nil,
         onCustomURLRequested: (() -> Void)? = nil,
-        onLibraryChanged: @escaping @MainActor (SpeechModelLibrarySnapshot) -> Void = { _ in }
+        onLibraryChanged: @escaping @MainActor (SpeechModelLibrarySnapshot) -> Void = { _ in },
+        onInstallProviderModel: ((SpeechSystemModelOption) -> Void)? = nil,
+        onCancelProviderModelInstall: ((SpeechSystemModelOption) -> Void)? = nil,
+        onDeleteProviderModel: (@MainActor (SpeechSystemModelOption) async throws -> Void)? = nil,
+        onRefreshProviderModels: (@MainActor () async -> Void)? = nil
     ) {
         self.library = library
         self._selectionStorageValue = selectionStorageValue
@@ -62,12 +74,18 @@ public struct SpeechPipelinePickerView: View {
         self.diarizationOptions = diarizationOptions
         self.labelPolicy = labelPolicy
         self.physicalMemoryBytes = physicalMemoryBytes
+        self.activeProviderInstall = activeProviderInstall
+        self.fluidAudioModelsDirectory = fluidAudioModelsDirectory
         self.onSelectionConfirmed = onSelectionConfirmed
         self.onDeleteModel = onDeleteModel
         self.onDownloadCuratedModel = onDownloadCuratedModel
         self.onImportRequested = onImportRequested
         self.onCustomURLRequested = onCustomURLRequested
         self.onLibraryChanged = onLibraryChanged
+        self.onInstallProviderModel = onInstallProviderModel
+        self.onCancelProviderModelInstall = onCancelProviderModelInstall
+        self.onDeleteProviderModel = onDeleteProviderModel
+        self.onRefreshProviderModels = onRefreshProviderModels
     }
 
     private var pipelineSelection: SpeechPipelineSelection? {
@@ -154,11 +172,17 @@ public struct SpeechPipelinePickerView: View {
                 curatedCatalog: curatedCatalog,
                 labelPolicy: labelPolicy,
                 physicalMemoryBytes: physicalMemoryBytes,
+                activeProviderInstall: activeProviderInstall,
+                fluidAudioModelsDirectory: fluidAudioModelsDirectory,
                 onDeleteModel: onDeleteModel,
                 onDownloadCuratedModel: onDownloadCuratedModel,
                 onImportRequested: onImportRequested,
                 onCustomURLRequested: onCustomURLRequested,
-                onLibraryChanged: onLibraryChanged
+                onLibraryChanged: onLibraryChanged,
+                onInstallProviderModel: onInstallProviderModel,
+                onCancelProviderModelInstall: onCancelProviderModelInstall,
+                onDeleteProviderModel: onDeleteProviderModel,
+                onRefreshProviderModels: onRefreshProviderModels
             )
             Divider()
             diarizationSection
