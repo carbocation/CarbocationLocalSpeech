@@ -143,46 +143,12 @@ private final class CLSSmokeHangSampler {
 #endif
 
 #if os(macOS)
-@main
-private enum CLSSmokeApp {
-    @MainActor
-    static func main() {
-        let app = NSApplication.shared
-        let appDelegate = CLSSmokeAppDelegate()
-        app.delegate = appDelegate
-        app.setActivationPolicy(.regular)
-        withExtendedLifetime(appDelegate) {
-            app.finishLaunching()
-            app.run()
-        }
-    }
-}
-
 @MainActor
 private final class CLSSmokeAppDelegate: NSObject, NSApplicationDelegate {
-    private var window: NSWindow?
     private let hangSampler = CLSSmokeHangSampler()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        configureMainMenu()
         hangSampler.start()
-
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1140, height: 740),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "CLSSmoke"
-        window.toolbarStyle = .unified
-        window.contentMinSize = NSSize(width: 780, height: 560)
-        window.contentViewController = NSHostingController(rootView: CLSSmokeRootView())
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        window.isReleasedWhenClosed = false
-        self.window = window
-
-        NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -192,55 +158,25 @@ private final class CLSSmokeAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         hangSampler.stop()
     }
-
-    private func configureMainMenu() {
-        let mainMenu = NSMenu()
-
-        let appMenuItem = NSMenuItem()
-        let appMenu = NSMenu()
-        appMenu.addItem(
-            withTitle: "Quit CLSSmoke",
-            action: #selector(NSApplication.terminate(_:)),
-            keyEquivalent: "q"
-        )
-        appMenuItem.submenu = appMenu
-        mainMenu.addItem(appMenuItem)
-
-        let editMenuItem = NSMenuItem()
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
-        editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        editMenuItem.submenu = editMenu
-        mainMenu.addItem(editMenuItem)
-
-        let windowMenuItem = NSMenuItem()
-        let windowMenu = NSMenu(title: "Window")
-        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
-        windowMenu.addItem(.separator())
-        windowMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        windowMenuItem.submenu = windowMenu
-        mainMenu.addItem(windowMenuItem)
-
-        NSApplication.shared.mainMenu = mainMenu
-        NSApplication.shared.windowsMenu = windowMenu
-    }
-}
-#else
-@main
-private struct CLSSmokeApp: App {
-    var body: some Scene {
-        WindowGroup {
-            CLSSmokeRootView()
-        }
-    }
 }
 #endif
+
+@main
+private struct CLSSmokeApp: App {
+#if os(macOS)
+    @NSApplicationDelegateAdaptor(CLSSmokeAppDelegate.self) private var appDelegate
+#endif
+
+    var body: some Scene {
+        WindowGroup("CLSSmoke") {
+            CLSSmokeRootView()
+        }
+#if os(macOS)
+        .defaultSize(width: 1140, height: 740)
+        .windowToolbarStyle(.unified)
+#endif
+    }
+}
 
 private enum CLSSmokePlatformColor {
     static var windowBackground: Color {
@@ -428,7 +364,7 @@ private struct CLSSmokeRootView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
-                        .frame(minWidth: 200)
+                        .fixedSize()
                     }
 
                     ToolbarItem(placement: .automatic) {
@@ -443,10 +379,8 @@ private struct CLSSmokeRootView: View {
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(CLSSmokePlatformColor.controlBackground)
-                            .clipShape(Capsule())
+                            .padding(.horizontal, 6)
+                            .frame(maxWidth: 200)
                         }
                     }
                 }
@@ -919,7 +853,7 @@ private struct CLSSmokeRootView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
-        .background(CLSSmokePlatformColor.windowBackground)
+        .background(CLSSmokePlatformColor.windowBackground, ignoresSafeAreaEdges: [])
     }
 
     private func optionChip(_ title: String, systemImage: String) -> some View {
@@ -931,7 +865,7 @@ private struct CLSSmokeRootView: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(CLSSmokePlatformColor.controlBackground)
+                .background(Color.secondary.opacity(0.14))
                 .clipShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -1102,7 +1036,7 @@ private struct CLSSmokeRootView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
-        .background(CLSSmokePlatformColor.windowBackground)
+        .background(CLSSmokePlatformColor.windowBackground, ignoresSafeAreaEdges: [])
     }
 
     @ViewBuilder
