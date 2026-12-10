@@ -174,7 +174,8 @@ private final class CLSSmokeAppDelegate: NSObject, NSApplicationDelegate {
             defer: false
         )
         window.title = "CLSSmoke"
-        window.contentMinSize = NSSize(width: 860, height: 580)
+        window.toolbarStyle = .unified
+        window.contentMinSize = NSSize(width: 780, height: 560)
         window.contentViewController = NSHostingController(rootView: CLSSmokeRootView())
         window.center()
         window.makeKeyAndOrderFront(nil)
@@ -414,12 +415,43 @@ private struct CLSSmokeRootView: View {
 #if os(macOS)
         NavigationSplitView(columnVisibility: $splitViewVisibility) {
             speechProvidersSidebar
-                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 390)
+                .navigationSplitViewColumnWidth(min: 260, ideal: 300, max: 360)
         } detail: {
             workspaceDetail
-                .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+                .toolbar {
+                    ToolbarItem(placement: .principal) {
+                        Picker("Workspace", selection: $selectedWorkspaceTab) {
+                            ForEach(CLSSmokeWorkspaceTab.desktopTabs) { tab in
+                                Text(tabLabel(for: tab)).tag(tab)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(minWidth: 200)
+                    }
+
+                    ToolbarItem(placement: .automatic) {
+                        if let providerName = selectedProviderDisplayName {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(isListening ? Color.green : (isStarting || isFileTranscribing ? Color.accentColor : Color.secondary.opacity(0.45)))
+                                    .frame(width: 7, height: 7)
+                                Text(providerName)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(CLSSmokePlatformColor.controlBackground)
+                            .clipShape(Capsule())
+                        }
+                    }
+                }
         }
-        .frame(minWidth: 860, minHeight: 580)
+        .frame(minWidth: 780, minHeight: 560)
 #else
         TabView(selection: $selectedWorkspaceTab) {
             liveWorkspace
@@ -505,8 +537,6 @@ private struct CLSSmokeRootView: View {
 
     private var workspaceDetail: some View {
         VStack(spacing: 0) {
-            workspaceHeaderBar
-            Divider()
             switch selectedWorkspaceTab {
             case .live, .models:
                 liveWorkspace
@@ -517,41 +547,6 @@ private struct CLSSmokeRootView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var workspaceHeaderBar: some View {
-        HStack(spacing: 12) {
-            Picker("Workspace", selection: $selectedWorkspaceTab) {
-                ForEach(CLSSmokeWorkspaceTab.desktopTabs) { tab in
-                    Text(tabLabel(for: tab)).tag(tab)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .fixedSize(horizontal: true, vertical: false)
-
-            Spacer(minLength: 8)
-
-            if let providerName = selectedProviderDisplayName {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(isListening ? Color.green : (isStarting || isFileTranscribing ? Color.accentColor : Color.secondary.opacity(0.45)))
-                        .frame(width: 7, height: 7)
-                    Text(providerName)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(CLSSmokePlatformColor.controlBackground)
-                .clipShape(Capsule())
-            }
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
-        .background(CLSSmokePlatformColor.windowBackground)
     }
 
     private func tabLabel(for tab: CLSSmokeWorkspaceTab) -> String {
@@ -798,7 +793,7 @@ private struct CLSSmokeRootView: View {
 
     private var liveControlStrip: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
+            CLSSmokeWrappingFlowLayout(spacing: 8, lineSpacing: 8) {
                 if isListening {
                     Button {
                         stopListening()
@@ -807,7 +802,6 @@ private struct CLSSmokeRootView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
-                    .fixedSize(horizontal: true, vertical: false)
 
                     Button {
                         if let selectedPipelineSelection {
@@ -817,7 +811,6 @@ private struct CLSSmokeRootView: View {
                         Label("Restart", systemImage: "arrow.clockwise")
                     }
                     .disabled(selectedSelection == nil || isConfirmDisabled)
-                    .fixedSize(horizontal: true, vertical: false)
                 } else if isStarting {
                     Button {} label: {
                         HStack(spacing: 6) {
@@ -828,14 +821,12 @@ private struct CLSSmokeRootView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(true)
-                    .fixedSize(horizontal: true, vertical: false)
 
                     Button {
                         stopListening()
                     } label: {
                         Label("Cancel", systemImage: "xmark")
                     }
-                    .fixedSize(horizontal: true, vertical: false)
                 } else {
                     Button {
                         if let selectedPipelineSelection {
@@ -846,7 +837,6 @@ private struct CLSSmokeRootView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(selectedSelection == nil || isConfirmDisabled)
-                    .fixedSize(horizontal: true, vertical: false)
                 }
 
                 if CLSSmokeLiveInput.allCases.count > 1 {
@@ -868,15 +858,24 @@ private struct CLSSmokeRootView: View {
                 } label: {
                     Label("Options", systemImage: "slider.horizontal.3")
                 }
-                .fixedSize(horizontal: true, vertical: false)
                 .popover(isPresented: $showLiveOptionsPopover, arrowEdge: .bottom) {
                     liveOptionsPopoverContent
                 }
 
-                liveActiveOptionChips
-
-                Spacer(minLength: 4)
+                if useLiveDiarization {
+                    optionChip("Diarization", systemImage: "person.2")
+                }
+                if recordLiveAudio {
+                    optionChip("Rec", systemImage: "record.circle")
+                }
+                if selectedStreamingSpeed != .balanced {
+                    optionChip(selectedStreamingSpeed.displayName, systemImage: "gauge.medium")
+                }
+                if selectedVADMode != .disabled {
+                    optionChip("VAD: \(selectedVADMode.displayName)", systemImage: "waveform.badge.magnifyingglass")
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             CLSSmokeLiveAudioMonitorSection(
                 store: audioInputMonitorStore,
@@ -921,24 +920,6 @@ private struct CLSSmokeRootView: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
         .background(CLSSmokePlatformColor.windowBackground)
-    }
-
-    @ViewBuilder
-    private var liveActiveOptionChips: some View {
-        HStack(spacing: 6) {
-            if useLiveDiarization {
-                optionChip("Diarization", systemImage: "person.2")
-            }
-            if recordLiveAudio {
-                optionChip("Rec", systemImage: "record.circle")
-            }
-            if selectedStreamingSpeed != .balanced {
-                optionChip(selectedStreamingSpeed.displayName, systemImage: "gauge.medium")
-            }
-            if selectedVADMode != .disabled {
-                optionChip("VAD: \(selectedVADMode.displayName)", systemImage: "waveform.badge.magnifyingglass")
-            }
-        }
     }
 
     private func optionChip(_ title: String, systemImage: String) -> some View {
@@ -1087,11 +1068,10 @@ private struct CLSSmokeRootView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
 
-            HStack(spacing: 16) {
+            CLSSmokeWrappingFlowLayout(spacing: 12, lineSpacing: 8) {
                 Toggle("Diarize speakers", isOn: $useFileDiarization)
                     .modifier(CLSSmokePlatformCheckboxToggleStyle())
                     .disabled(isFileTranscribing || isStarting)
-                    .fixedSize(horizontal: true, vertical: false)
 
                 if useFileDiarization {
                     Picker("Speaker count", selection: fileDiarizationSpeakerCountModeBinding) {
@@ -1106,9 +1086,8 @@ private struct CLSSmokeRootView: View {
 
                     fileDiarizationInlineSpeakerSteppers
                 }
-
-                Spacer(minLength: 4)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 8) {
                 if isFileTranscribing {
@@ -3029,6 +3008,91 @@ private struct CLSSmokeLiveAudioMonitorSection: View {
                     )
                 }
             }
+        }
+    }
+}
+
+private struct CLSSmokeWrappingFlowLayout: Layout {
+    var spacing: CGFloat = 8
+    var lineSpacing: CGFloat = 8
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache _: inout ()
+    ) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var rows: [(width: CGFloat, height: CGFloat)] = []
+        var currentRowWidth: CGFloat = 0
+        var currentRowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let itemProposal = ProposedViewSize(
+                width: maxWidth.isFinite ? maxWidth : nil,
+                height: nil
+            )
+            let size = subview.sizeThatFits(itemProposal)
+            if currentRowWidth > 0, currentRowWidth + spacing + size.width > maxWidth {
+                rows.append((currentRowWidth, currentRowHeight))
+                currentRowWidth = size.width
+                currentRowHeight = size.height
+            } else {
+                currentRowWidth = currentRowWidth > 0 ? currentRowWidth + spacing + size.width : size.width
+                currentRowHeight = max(currentRowHeight, size.height)
+            }
+        }
+        if currentRowWidth > 0 || currentRowHeight > 0 {
+            rows.append((currentRowWidth, currentRowHeight))
+        }
+
+        let totalHeight = rows.reduce(CGFloat(0)) { $0 + $1.height }
+            + CGFloat(max(0, rows.count - 1)) * lineSpacing
+        let resolvedWidth = maxWidth.isFinite
+            ? maxWidth
+            : (rows.map(\.width).max() ?? 0)
+        return CGSize(width: resolvedWidth, height: totalHeight)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal _: ProposedViewSize,
+        subviews: Subviews,
+        cache _: inout ()
+    ) {
+        let maxWidth = bounds.width
+        var rows: [[(subview: LayoutSubview, size: CGSize)]] = []
+        var currentRow: [(subview: LayoutSubview, size: CGSize)] = []
+        var currentRowWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            if !currentRow.isEmpty, currentRowWidth + spacing + size.width > maxWidth {
+                rows.append(currentRow)
+                currentRow = [(subview, size)]
+                currentRowWidth = size.width
+            } else {
+                currentRowWidth = currentRow.isEmpty ? size.width : currentRowWidth + spacing + size.width
+                currentRow.append((subview, size))
+            }
+        }
+        if !currentRow.isEmpty {
+            rows.append(currentRow)
+        }
+
+        var y = bounds.minY
+        for row in rows {
+            let rowHeight = row.map(\.size.height).max() ?? 0
+            var x = bounds.minX
+            for item in row {
+                let itemY = y + (rowHeight - item.size.height) * 0.5
+                item.subview.place(
+                    at: CGPoint(x: x, y: itemY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(item.size)
+                )
+                x += item.size.width + spacing
+            }
+            y += rowHeight + lineSpacing
         }
     }
 }
