@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 
@@ -334,46 +335,83 @@ public actor AudioChunkFileRecorder {
         }
 
         buffer.frameLength = AVAudioFrameCount(frameCount)
+        guard frameCount > 0 else {
+            return buffer
+        }
+
+        let channelCount = chunk.channelCount
         switch recordingFormat {
         case .cafFloat32:
             guard let channels = buffer.floatChannelData else {
                 throw AudioRecordingError.invalidFrameCount(
                     sampleCount: chunk.samples.count,
-                    channelCount: chunk.channelCount
+                    channelCount: channelCount
                 )
             }
-            for frame in 0..<frameCount {
-                for channel in 0..<chunk.channelCount {
-                    channels[channel][frame] = chunk.samples[frame * chunk.channelCount + channel]
+            chunk.samples.withUnsafeBufferPointer { source in
+                guard let base = source.baseAddress else { return }
+                if channelCount == 1 {
+                    memcpy(channels[0], base, frameCount * MemoryLayout<Float>.stride)
+                } else if channelCount == 2 {
+                    var split = DSPSplitComplex(realp: channels[0], imagp: channels[1])
+                    base.withMemoryRebound(to: DSPComplex.self, capacity: frameCount) { complexPtr in
+                        vDSP_ctoz(complexPtr, 2, &split, 1, vDSP_Length(frameCount))
+                    }
+                } else {
+                    var zero: Float = 0
+                    for channel in 0..<channelCount {
+                        vDSP_vsadd(
+                            base.advanced(by: channel),
+                            vDSP_Stride(channelCount),
+                            &zero,
+                            channels[channel],
+                            1,
+                            vDSP_Length(frameCount)
+                        )
+                    }
                 }
             }
         case .wavPCM16:
             guard let channels = buffer.int16ChannelData else {
                 throw AudioRecordingError.invalidFrameCount(
                     sampleCount: chunk.samples.count,
-                    channelCount: chunk.channelCount
+                    channelCount: channelCount
                 )
             }
-            for frame in 0..<frameCount {
-                for channel in 0..<chunk.channelCount {
-                    channels[channel][frame] = pcm16Sample(
-                        from: chunk.samples[frame * chunk.channelCount + channel]
-                    )
+            var low: Float = -1.0
+            var high: Float = 1.0
+            var scale = Float(Int16.max)
+            var scratch = [Float](repeating: 0, count: frameCount)
+            chunk.samples.withUnsafeBufferPointer { source in
+                guard let base = source.baseAddress else { return }
+                scratch.withUnsafeMutableBufferPointer { scratchBuffer in
+                    guard let scratchPtr = scratchBuffer.baseAddress else { return }
+                    let count = vDSP_Length(frameCount)
+                    var zero: Float = 0
+                    for channel in 0..<channelCount {
+                        let sourcePtr: UnsafePointer<Float>
+                        if channelCount == 1 {
+                            sourcePtr = base
+                        } else {
+                            vDSP_vsadd(
+                                base.advanced(by: channel),
+                                vDSP_Stride(channelCount),
+                                &zero,
+                                scratchPtr,
+                                1,
+                                count
+                            )
+                            sourcePtr = UnsafePointer(scratchPtr)
+                        }
+                        vDSP_vclip(sourcePtr, 1, &low, &high, scratchPtr, 1, count)
+                        vDSP_vsmul(scratchPtr, 1, &scale, scratchPtr, 1, count)
+                        vDSP_vfix16(scratchPtr, 1, channels[channel], 1, count)
+                    }
                 }
             }
         }
 
         return buffer
-    }
-
-    private static func pcm16Sample(from sample: Float) -> Int16 {
-        if sample >= 1 {
-            return Int16.max
-        }
-        if sample <= -1 {
-            return Int16.min
-        }
-        return Int16(sample * Float(Int16.max))
     }
 }
 

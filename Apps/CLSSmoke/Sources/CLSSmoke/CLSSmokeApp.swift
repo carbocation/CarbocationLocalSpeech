@@ -286,7 +286,7 @@ private struct CLSSmokeRootView: View {
     @State private var isStarting = false
     @State private var isListening = false
     @State private var activeListeningInput: CLSSmokeLiveInput?
-    @State private var audioInputMonitor = AudioInputSilenceMonitor()
+    @State private var audioInputMonitorStore = AudioInputMonitorStore()
     @State private var captureSession: (any AudioCapturing)?
     @State private var transcriptionTask: Task<Void, Never>?
     @State private var activeSessionID: UUID?
@@ -731,17 +731,16 @@ private struct CLSSmokeRootView: View {
                 Spacer()
             }
 
-            let meterInput = activeListeningInput ?? selectedLiveInput
-            AudioInputLevelMeterView(
-                sourceLabel: meterInput.displayName,
-                systemImageName: meterInput.systemImageName,
-                monitor: audioInputMonitor,
-                isActive: isListening || isStarting
+            CLSSmokeLiveAudioMonitorSection(
+                store: audioInputMonitorStore,
+                input: activeListeningInput ?? selectedLiveInput,
+                isActive: isListening || isStarting,
+                isListening: isListening,
+                systemAudioInputIsAvailable: systemAudioInputIsAvailable,
+                onSwitchInput: { targetInput in
+                    switchLiveInputAndRestart(to: targetInput)
+                }
             )
-
-            if isListening && audioInputMonitor.isSustainedSilence {
-                silenceWarningBanner(for: meterInput)
-            }
 
             liveInputSettings
 
@@ -755,33 +754,6 @@ private struct CLSSmokeRootView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
-    }
-
-    @ViewBuilder
-    private func silenceWarningBanner(for input: CLSSmokeLiveInput) -> some View {
-        let silentSeconds = max(1, Int(audioInputMonitor.continuousSilenceDuration.rounded(.down)))
-        switch input {
-        case .systemAudio:
-            AudioInputSilenceWarningBanner(
-                title: "System Audio is silent",
-                message: "No desktop playback audio detected for \(silentSeconds)s. Speaking into your microphone?",
-                actionTitle: "Switch to Microphone",
-                actionSystemImageName: CLSSmokeLiveInput.microphone.systemImageName,
-                action: {
-                    switchLiveInputAndRestart(to: .microphone)
-                }
-            )
-        case .microphone:
-            AudioInputSilenceWarningBanner(
-                title: "Microphone is silent",
-                message: "No microphone audio detected for \(silentSeconds)s. Check your mute switch or input device.",
-                actionTitle: systemAudioInputIsAvailable ? "Switch to System Audio" : nil,
-                actionSystemImageName: systemAudioInputIsAvailable ? CLSSmokeLiveInput.systemAudio.systemImageName : nil,
-                action: systemAudioInputIsAvailable ? {
-                    switchLiveInputAndRestart(to: .systemAudio)
-                } : nil
-            )
-        }
     }
 
     private var liveInputSettings: some View {
@@ -1329,7 +1301,7 @@ private struct CLSSmokeRootView: View {
         activeListeningInput = liveInput
         activeRecordingURL = nil
         loadedInfo = nil
-        audioInputMonitor.reset()
+        audioInputMonitorStore.reset()
         resetTranscriptDiagnostics()
         isStarting = true
         isListening = false
@@ -1364,7 +1336,7 @@ private struct CLSSmokeRootView: View {
         isListening = false
         activeListeningInput = nil
         activeRecordingURL = nil
-        audioInputMonitor.reset()
+        audioInputMonitorStore.reset()
 
         if unloadProvider {
             loadedInfo = nil
@@ -2282,7 +2254,7 @@ private struct CLSSmokeRootView: View {
 
     private func appendEvent(_ event: TranscriptEvent) {
         if case .audioLevel(let level) = event {
-            audioInputMonitor.record(level)
+            audioInputMonitorStore.record(level)
         }
 
         let didLogEvent = shouldLogEvent(event)
@@ -2703,7 +2675,7 @@ private struct CLSSmokeRootView: View {
         transcriptionTask = nil
         activeSessionID = nil
         activeListeningInput = nil
-        audioInputMonitor.reset()
+        audioInputMonitorStore.reset()
         isStarting = false
         isListening = false
         statusMessage = message
@@ -2767,6 +2739,55 @@ private struct CLSSmokeVADAvailability: Hashable {
 private struct CLSSmokeLiveRecordingContext {
     var fileURL: URL
     var recorder: AudioChunkFileRecorder
+}
+
+private struct CLSSmokeLiveAudioMonitorSection: View {
+    let store: AudioInputMonitorStore
+    let input: CLSSmokeLiveInput
+    let isActive: Bool
+    let isListening: Bool
+    let systemAudioInputIsAvailable: Bool
+    let onSwitchInput: (CLSSmokeLiveInput) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            AudioInputLevelMeterView(
+                sourceLabel: input.displayName,
+                systemImageName: input.systemImageName,
+                displayLevel: store.displayLevel,
+                isSustainedSilence: store.isSustainedSilence,
+                hasReceivedLevel: store.hasReceivedLevel,
+                isClipping: store.isClipping,
+                isActive: isActive
+            )
+
+            if isListening && store.isSustainedSilence {
+                let silentSeconds = max(1, store.silentSeconds)
+                switch input {
+                case .systemAudio:
+                    AudioInputSilenceWarningBanner(
+                        title: "System Audio is silent",
+                        message: "No desktop playback audio detected for \(silentSeconds)s. Speaking into your microphone?",
+                        actionTitle: "Switch to Microphone",
+                        actionSystemImageName: CLSSmokeLiveInput.microphone.systemImageName,
+                        action: {
+                            onSwitchInput(.microphone)
+                        }
+                    )
+                case .microphone:
+                    AudioInputSilenceWarningBanner(
+                        title: "Microphone is silent",
+                        message: "No microphone audio detected for \(silentSeconds)s. Check your mute switch or input device.",
+                        actionTitle: systemAudioInputIsAvailable ? "Switch to System Audio" : nil,
+                        actionSystemImageName: systemAudioInputIsAvailable ? CLSSmokeLiveInput.systemAudio.systemImageName : nil,
+                        action: systemAudioInputIsAvailable ? {
+                            onSwitchInput(.systemAudio)
+                        } : nil
+                    )
+                }
+            }
+        }
+    }
 }
 
 private enum CLSSmokeStreamingSpeed: String, CaseIterable, Identifiable {

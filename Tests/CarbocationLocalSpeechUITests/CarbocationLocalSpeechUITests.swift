@@ -632,4 +632,33 @@ final class CarbocationLocalSpeechUITests: XCTestCase {
         XCTAssertEqual(attributed.volatileLiveBubbleText, "[Speaker 1] delighted.")
         XCTAssertEqual(attributed.liveFooterDisplayText, "[Speaker 1] delighted.")
     }
+
+    @MainActor
+    func testAudioInputMonitorStoreQuantizesLevelAndTracksSilence() {
+        let store = AudioInputMonitorStore(
+            monitor: AudioInputSilenceMonitor(silenceDurationThreshold: 2.0)
+        )
+        XCTAssertEqual(store.displayLevel, 0)
+        XCTAssertFalse(store.hasReceivedLevel)
+        XCTAssertFalse(store.isSustainedSilence)
+
+        store.record(AudioLevel(rms: 0, peak: 0, time: 0.0))
+        XCTAssertTrue(store.hasReceivedLevel)
+        XCTAssertFalse(store.isSustainedSilence)
+
+        store.record(AudioLevel(rms: 0, peak: 0, time: 2.5))
+        XCTAssertTrue(store.isSustainedSilence)
+        XCTAssertEqual(store.silentSeconds, 2)
+
+        store.record(AudioLevel(rms: 0.2, peak: 0.99, time: 2.6))
+        XCTAssertFalse(store.isSustainedSilence)
+        XCTAssertEqual(store.silentSeconds, 0)
+        XCTAssertTrue(store.isClipping)
+        XCTAssertGreaterThan(store.displayLevel, 0.5)
+
+        store.reset()
+        XCTAssertFalse(store.hasReceivedLevel)
+        XCTAssertEqual(store.displayLevel, 0)
+        XCTAssertFalse(store.isClipping)
+    }
 }

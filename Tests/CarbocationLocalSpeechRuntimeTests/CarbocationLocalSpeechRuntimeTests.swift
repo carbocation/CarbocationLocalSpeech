@@ -1361,6 +1361,51 @@ final class CarbocationLocalSpeechRuntimeTests: XCTestCase {
         XCTAssertEqual(attributedSnapshots.last?.stable.segments.first?.speaker, speaker)
     }
 
+    func testStreamingAnalyzerResamplesHighRateStereoOnceBeforeFanOut() async throws {
+        let asrRecorder = AudioChunkRecorder()
+        let diarizationRecorder = AudioChunkRecorder()
+        let analyzer = LocalSpeechAnalyzer(
+            transcriber: RecordingStreamingTranscriber(recorder: asrRecorder, events: []),
+            streamingDiarizer: RecordingStreamingDiarizer(recorder: diarizationRecorder, snapshots: [])
+        )
+
+        let stereo48k = AsyncThrowingStream<AudioChunk, Error> { continuation in
+            for index in 0..<4 {
+                let frameCount = 4_800 // 100 ms @ 48 kHz
+                var interleaved = [Float](repeating: 0, count: frameCount * 2)
+                for frame in 0..<frameCount {
+                    let t = Double(index * frameCount + frame) / 48_000.0
+                    let value = Float(sin(2.0 * .pi * 440.0 * t) * 0.25)
+                    interleaved[frame * 2] = value
+                    interleaved[frame * 2 + 1] = value
+                }
+                continuation.yield(AudioChunk(
+                    samples: interleaved,
+                    sampleRate: 48_000,
+                    channelCount: 2,
+                    startTime: Double(index) * 0.1,
+                    duration: 0.1
+                ))
+            }
+            continuation.finish()
+        }
+
+        let stream = analyzer.stream(
+            audio: stereo48k,
+            options: StreamingSpeechAnalysisOptions(
+                diarization: StreamingDiarizationRequest(attributionJitterBufferDelay: 0)
+            )
+        )
+        for try await _ in stream {}
+
+        let asrChunks = await asrRecorder.recordedChunks()
+        let diarizationChunks = await diarizationRecorder.recordedChunks()
+        XCTAssertFalse(asrChunks.isEmpty)
+        XCTAssertEqual(asrChunks.count, diarizationChunks.count)
+        XCTAssertTrue(asrChunks.allSatisfy { $0.sampleRate == 16_000 && $0.channelCount == 1 })
+        XCTAssertTrue(diarizationChunks.allSatisfy { $0.sampleRate == 16_000 && $0.channelCount == 1 })
+    }
+
     func testEngineRegistersDiarizerForAnalyzerConstruction() async {
         let engine = LocalSpeechEngine()
         let speaker = SpeakerID(rawValue: "A")

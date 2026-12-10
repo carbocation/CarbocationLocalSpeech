@@ -418,6 +418,7 @@ public actor FluidAudioStreamingSpeakerDiarizer: CarbocationLocalSpeech.Streamin
         }
         var baseTime: TimeInterval?
         var recoveryGeneration = 0
+        var lastEmittedSnapshot: StreamingDiarizationSnapshot?
 
         func emitSnapshotIfNeeded(baseTime currentBaseTime: TimeInterval, tentative: Bool) {
             let snapshot = Self.mapSnapshot(
@@ -429,7 +430,8 @@ public actor FluidAudioStreamingSpeakerDiarizer: CarbocationLocalSpeech.Streamin
                 displayName: session.displayName,
                 speakerNamespace: Self.speakerNamespace(forRecoveryGeneration: recoveryGeneration)
             )
-            if snapshot.hasTurns {
+            if snapshot.hasTurns && snapshot != lastEmittedSnapshot {
+                lastEmittedSnapshot = snapshot
                 continuation.yield(snapshot)
             }
         }

@@ -200,4 +200,45 @@ final class AudioInputSilenceMonitorTests: XCTestCase {
         // 3 speech decodes + at most 1 endpoint decode on pause — NOT 8+ decodes during 5s of silence!
         XCTAssertLessThanOrEqual(totalDecodes, 4)
     }
+
+    func testVectorizedAudioRecorderPreservesStereoWAVAndStereoCAF() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CarbocationRecorderVec-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let wavURL = dir.appendingPathComponent("stereo.wav")
+        let wavRecorder = AudioChunkFileRecorder(configuration: AudioRecordingConfiguration(
+            fileURL: wavURL,
+            format: .wavPCM16
+        ))
+        let stereoSamples: [Float] = [-1.5, 0.5, 0.25, -0.25, 1.5, -1.0]
+        try await wavRecorder.record(AudioChunk(
+            samples: stereoSamples,
+            sampleRate: 48_000,
+            channelCount: 2,
+            startTime: 0
+        ))
+        let maybeWavSummary = try await wavRecorder.finish()
+        let wavSummary = try XCTUnwrap(maybeWavSummary)
+        XCTAssertEqual(wavSummary.frameCount, 3)
+        XCTAssertEqual(wavSummary.channelCount, 2)
+
+        let cafURL = dir.appendingPathComponent("stereo.caf")
+        let cafRecorder = AudioChunkFileRecorder(configuration: AudioRecordingConfiguration(
+            fileURL: cafURL,
+            format: .cafFloat32
+        ))
+        let cafSamples: [Float] = [0.1, 0.2, 0.3, -0.4, -0.5, -0.6]
+        try await cafRecorder.record(AudioChunk(
+            samples: cafSamples,
+            sampleRate: 48_000,
+            channelCount: 2,
+            startTime: 0
+        ))
+        let maybeCafSummary = try await cafRecorder.finish()
+        let cafSummary = try XCTUnwrap(maybeCafSummary)
+        XCTAssertEqual(cafSummary.frameCount, 3)
+        XCTAssertEqual(cafSummary.channelCount, 2)
+    }
 }

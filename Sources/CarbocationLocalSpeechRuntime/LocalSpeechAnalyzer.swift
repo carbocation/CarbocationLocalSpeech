@@ -234,29 +234,58 @@ private func streamWithDiarization(
                 group.addTask {
                     var reportedDroppedConsumers = Set<AudioStreamConsumer>()
                     var broadcastError: Error?
+                    var sharedResampler: StreamingAudioResampler?
+
+                    func emitNormalized(_ chunk: AudioChunk) async throws -> Bool {
+                        let result: AudioStreamBroadcastResult
+                        do {
+                            result = try await audioBroadcast.broadcaster.broadcast(chunk)
+                        } catch {
+                            broadcastError = error
+                            throw error
+                        }
+                        for consumer in result.droppedConsumers where reportedDroppedConsumers.insert(consumer).inserted {
+                            if consumer == .diarization {
+                                if let diagnostic = await state.recordDiarizationDropped() {
+                                    try yieldStreamingEvent(.transcription(.diagnostic(diagnostic)), to: continuation)
+                                }
+                            } else {
+                                try yieldStreamingEvent(.transcription(.diagnostic(SpeechDiagnostic(
+                                    source: "analyzer",
+                                    message: "Dropped \(consumer.displayName) stream after it exceeded the real-time fan-out buffer limit; transcription will continue."
+                                ))), to: continuation)
+                            }
+                        }
+                        return result.hasActiveConsumers
+                    }
+
                     do {
                         for try await chunk in audio {
                             try Task.checkCancellation()
-                            let result: AudioStreamBroadcastResult
-                            do {
-                                result = try await audioBroadcast.broadcaster.broadcast(chunk)
-                            } catch {
-                                broadcastError = error
-                                throw error
-                            }
-                            for consumer in result.droppedConsumers where reportedDroppedConsumers.insert(consumer).inserted {
-                                if consumer == .diarization {
-                                    if let diagnostic = await state.recordDiarizationDropped() {
-                                        try yieldStreamingEvent(.transcription(.diagnostic(diagnostic)), to: continuation)
-                                    }
-                                } else {
-                                    try yieldStreamingEvent(.transcription(.diagnostic(SpeechDiagnostic(
-                                        source: "analyzer",
-                                        message: "Dropped \(consumer.displayName) stream after it exceeded the real-time fan-out buffer limit; transcription will continue."
-                                    ))), to: continuation)
+                            let needsSharedNormalization = sharedResampler != nil
+                                || abs(chunk.sampleRate - 16_000) > 0.000_1
+                                || chunk.channelCount != 1
+
+                            let chunkToBroadcast: AudioChunk
+                            if needsSharedNormalization {
+                                let resampler = sharedResampler ?? StreamingAudioResampler(
+                                    targetSampleRate: 16_000,
+                                    targetChannelCount: 1
+                                )
+                                sharedResampler = resampler
+                                let normalized = try resampler.process(chunk)
+                                if normalized.samples.isEmpty && normalized.recoveryEvent == nil {
+                                    continue
                                 }
+                                chunkToBroadcast = normalized
+                            } else {
+                                chunkToBroadcast = chunk
                             }
-                            guard result.hasActiveConsumers else { break }
+
+                            guard try await emitNormalized(chunkToBroadcast) else { break }
+                        }
+                        if let tail = try sharedResampler?.flush(), !tail.samples.isEmpty {
+                            _ = try await emitNormalized(tail)
                         }
                         await audioBroadcast.broadcaster.finish()
                     } catch is CancellationError {
