@@ -18,6 +18,7 @@ public struct SpeechModelLibraryPickerView: View {
     private let title: String
     private let confirmTitle: String
     private let confirmDisabled: Bool
+    private let showsHeader: Bool
     private let showsConfirmationFooter: Bool
     private let systemOptions: [SpeechSystemModelOption]
     private let fluidAudioOptions: [SpeechSystemModelOption]
@@ -45,6 +46,7 @@ public struct SpeechModelLibraryPickerView: View {
         title: String = "Choose a Speech Provider",
         confirmTitle: String = "Use Selected Provider",
         confirmDisabled: Bool = false,
+        showsHeader: Bool = true,
         showsConfirmationFooter: Bool = true,
         systemOptions: [SpeechSystemModelOption] = [],
         fluidAudioOptions: [SpeechSystemModelOption] = [],
@@ -63,6 +65,7 @@ public struct SpeechModelLibraryPickerView: View {
         self.title = title
         self.confirmTitle = confirmTitle
         self.confirmDisabled = confirmDisabled
+        self.showsHeader = showsHeader
         self.showsConfirmationFooter = showsConfirmationFooter
         self.systemOptions = systemOptions
         self.fluidAudioOptions = fluidAudioOptions
@@ -131,8 +134,10 @@ public struct SpeechModelLibraryPickerView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider()
+            if showsHeader {
+                header
+                Divider()
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if !displayedSystemOptions.isEmpty {

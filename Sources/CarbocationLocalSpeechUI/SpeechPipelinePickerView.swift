@@ -8,7 +8,9 @@ public struct SpeechPipelinePickerView: View {
     private let title: String
     private let confirmTitle: String
     private let confirmDisabled: Bool
+    private let showsHeader: Bool
     private let showsConfirmationFooter: Bool
+    private let collapsesDiarizationDefaults: Bool
     private let systemOptions: [SpeechSystemModelOption]
     private let fluidAudioOptions: [SpeechSystemModelOption]
     private let curatedCatalog: [CuratedSpeechModel]
@@ -21,6 +23,7 @@ public struct SpeechPipelinePickerView: View {
     private let onImportRequested: (() -> Void)?
     private let onCustomURLRequested: (() -> Void)?
     private let onLibraryChanged: @MainActor (SpeechModelLibrarySnapshot) -> Void
+    @State private var isDiarizationExpanded: Bool
 
     public init(
         library: SpeechModelLibrary,
@@ -28,7 +31,9 @@ public struct SpeechPipelinePickerView: View {
         title: String = "Choose a Speech Pipeline",
         confirmTitle: String = "Use Selected Pipeline",
         confirmDisabled: Bool = false,
+        showsHeader: Bool = true,
         showsConfirmationFooter: Bool = true,
+        collapsesDiarizationDefaults: Bool = false,
         systemOptions: [SpeechSystemModelOption] = [],
         fluidAudioOptions: [SpeechSystemModelOption] = [],
         curatedCatalog: [CuratedSpeechModel] = CuratedSpeechModelCatalog.all,
@@ -47,7 +52,10 @@ public struct SpeechPipelinePickerView: View {
         self.title = title
         self.confirmTitle = confirmTitle
         self.confirmDisabled = confirmDisabled
+        self.showsHeader = showsHeader
         self.showsConfirmationFooter = showsConfirmationFooter
+        self.collapsesDiarizationDefaults = collapsesDiarizationDefaults
+        self._isDiarizationExpanded = State(initialValue: !collapsesDiarizationDefaults)
         self.systemOptions = systemOptions
         self.fluidAudioOptions = fluidAudioOptions
         self.curatedCatalog = curatedCatalog
@@ -130,13 +138,16 @@ public struct SpeechPipelinePickerView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider()
+            if showsHeader {
+                header
+                Divider()
+            }
             SpeechModelLibraryPickerView(
                 library: library,
                 selectionStorageValue: transcriptionBinding,
                 title: "Transcription Provider",
                 confirmDisabled: confirmDisabled,
+                showsHeader: false,
                 showsConfirmationFooter: false,
                 systemOptions: systemOptions,
                 fluidAudioOptions: fluidAudioOptions,
@@ -181,25 +192,68 @@ public struct SpeechPipelinePickerView: View {
     }
 
     private var diarizationSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Diarization Defaults")
-                .font(.headline)
+        Group {
+            if collapsesDiarizationDefaults {
+                DisclosureGroup(isExpanded: $isDiarizationExpanded) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        diarizationPickers
+                    }
+                    .padding(.top, 8)
+                } label: {
+                    HStack(spacing: 6) {
+                        Label("Diarization Models", systemImage: "person.2.wave.2")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer(minLength: 4)
+                        if !isDiarizationExpanded {
+                            Text(compactDiarizationSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Diarization Defaults")
+                        .font(.headline)
 
-            diarizationDefaultPicker(
-                title: "File diarization",
-                unavailableMessage: "No file diarization models are available.",
-                selection: fileDiarizationBinding,
-                options: fileOptions
-            )
-
-            diarizationDefaultPicker(
-                title: "Live diarization",
-                unavailableMessage: "No live diarization models are available.",
-                selection: streamingDiarizationBinding,
-                options: streamingOptions
-            )
+                    diarizationPickers
+                }
+                .padding(20)
+            }
         }
-        .padding(20)
+    }
+
+    @ViewBuilder
+    private var diarizationPickers: some View {
+        diarizationDefaultPicker(
+            title: "File diarization",
+            unavailableMessage: "No file diarization models are available.",
+            selection: fileDiarizationBinding,
+            options: fileOptions
+        )
+
+        diarizationDefaultPicker(
+            title: "Live diarization",
+            unavailableMessage: "No live diarization models are available.",
+            selection: streamingDiarizationBinding,
+            options: streamingOptions
+        )
+    }
+
+    private var compactDiarizationSummary: String {
+        let streamingName = streamingOptions.first {
+            $0.selection.storageValue == streamingDiarizationBinding.wrappedValue
+        }?.displayName
+        if let streamingName {
+            return streamingName
+                .replacingOccurrences(of: "FluidAudio streaming ", with: "")
+                .replacingOccurrences(of: "FluidAudio ", with: "")
+        }
+        return "Default"
     }
 
     private func diarizationDefaultPicker(

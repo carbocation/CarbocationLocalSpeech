@@ -661,4 +661,34 @@ final class CarbocationLocalSpeechUITests: XCTestCase {
         XCTAssertEqual(store.displayLevel, 0)
         XCTAssertFalse(store.isClipping)
     }
+
+    func testLiveTranscriptTurnBridgesTransientSameSpeakerGapsAndPreservesSpeakerChanges() {
+        let speaker0 = SpeakerID(rawValue: "speaker_0")
+        let speaker1 = SpeakerID(rawValue: "speaker_1")
+        let segments = [
+            TranscriptSegment(text: "So you won't mind, but", startTime: 0.0, endTime: 1.5, speaker: speaker0),
+            TranscriptSegment(text: "hey!", startTime: 1.5, endTime: 1.8, speaker: nil),
+            TranscriptSegment(text: "Back up.", startTime: 1.8, endTime: 2.5, speaker: speaker0),
+            TranscriptSegment(text: "um", startTime: 2.5, endTime: 2.8, speaker: nil),
+            TranscriptSegment(text: "Non-alcoholic beer.", startTime: 2.8, endTime: 4.0, speaker: speaker1)
+        ]
+
+        let turns = LiveTranscriptTurn.turns(from: segments)
+
+        XCTAssertEqual(turns.count, 3)
+        XCTAssertEqual(turns[0].speaker, speaker0)
+        XCTAssertEqual(turns[0].speakerLabel, "Speaker 0")
+        XCTAssertEqual(turns[0].text, "So you won't mind, but hey! Back up.")
+        XCTAssertNil(turns[1].speaker)
+        XCTAssertEqual(turns[1].text, "um")
+        XCTAssertEqual(turns[2].speaker, speaker1)
+        XCTAssertEqual(turns[2].speakerLabel, "Speaker 1")
+        XCTAssertEqual(turns[2].text, "Non-alcoholic beer.")
+
+        var incremental = LiveTranscriptDebugSnapshot()
+        for count in 1...segments.count {
+            incremental.apply(StreamingTranscriptSnapshot(stable: Transcript(segments: Array(segments.prefix(count)))))
+        }
+        XCTAssertEqual(incremental.stableTurns, turns)
+    }
 }

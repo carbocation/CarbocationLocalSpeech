@@ -168,13 +168,13 @@ private final class CLSSmokeAppDelegate: NSObject, NSApplicationDelegate {
         hangSampler.start()
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+            contentRect: NSRect(x: 0, y: 0, width: 1140, height: 740),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = "CLSSmoke"
-        window.contentMinSize = NSSize(width: 1240, height: 680)
+        window.contentMinSize = NSSize(width: 860, height: 580)
         window.contentViewController = NSHostingController(rootView: CLSSmokeRootView())
         window.center()
         window.makeKeyAndOrderFront(nil)
@@ -194,6 +194,7 @@ private final class CLSSmokeAppDelegate: NSObject, NSApplicationDelegate {
 
     private func configureMainMenu() {
         let mainMenu = NSMenu()
+
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(
@@ -203,7 +204,30 @@ private final class CLSSmokeAppDelegate: NSObject, NSApplicationDelegate {
         )
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
         NSApplication.shared.mainMenu = mainMenu
+        NSApplication.shared.windowsMenu = windowMenu
     }
 }
 #else
@@ -319,6 +343,12 @@ private struct CLSSmokeRootView: View {
     @State private var werReferenceWordCount = 0
     @State private var currentTranscriptWERReport: CLSSmokeWERReport?
     @State private var lastCurrentTranscriptWERUpdateDate = Date.distantPast
+    @State private var selectedWorkspaceTab = CLSSmokeWorkspaceTab.live
+    @State private var splitViewVisibility = NavigationSplitViewVisibility.all
+    @State private var showLiveOptionsPopover = false
+    @State private var showLiveLog = false
+    @State private var showFileDiagnostics = false
+    @State private var recentlyCopiedFileTranscript = false
     @State private var liveDiagnostics = CLSSmokeLiveDiagnosticsState()
 
     private let maximumRetainedEvents = 1_000
@@ -382,44 +412,71 @@ private struct CLSSmokeRootView: View {
     @ViewBuilder
     private var rootContent: some View {
 #if os(macOS)
-        HStack(spacing: 0) {
-            speechProvidersColumn
-                .frame(width: 430)
-
-            Divider()
-
-            diagnosticsColumn
+        NavigationSplitView(columnVisibility: $splitViewVisibility) {
+            speechProvidersSidebar
+                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 390)
+        } detail: {
+            workspaceDetail
+                .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 1240, minHeight: 680)
+        .frame(minWidth: 860, minHeight: 580)
 #else
-        TabView {
-            speechProvidersColumn
+        TabView(selection: $selectedWorkspaceTab) {
+            liveWorkspace
+                .tabItem {
+                    Label(CLSSmokeWorkspaceTab.live.displayName, systemImage: CLSSmokeWorkspaceTab.live.systemImageName)
+                }
+                .tag(CLSSmokeWorkspaceTab.live)
+
+            fileWorkspace
+                .tabItem {
+                    Label(CLSSmokeWorkspaceTab.file.displayName, systemImage: CLSSmokeWorkspaceTab.file.systemImageName)
+                }
+                .tag(CLSSmokeWorkspaceTab.file)
+
+            werWorkspace
+                .tabItem {
+                    Label(CLSSmokeWorkspaceTab.benchmark.displayName, systemImage: CLSSmokeWorkspaceTab.benchmark.systemImageName)
+                }
+                .tag(CLSSmokeWorkspaceTab.benchmark)
+
+            speechProvidersSidebar
                 .tabItem {
                     Label("Models", systemImage: "shippingbox")
                 }
-
-            diagnosticsColumn
-                .tabItem {
-                    Label("Diagnostics", systemImage: "waveform.path.ecg")
-                }
+                .tag(CLSSmokeWorkspaceTab.models)
         }
 #endif
     }
 
-    private var speechProvidersColumn: some View {
+    private var speechProvidersSidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Speech Providers")
-                .font(.title2.weight(.semibold))
-                .padding(.horizontal, 20)
-                .padding(.vertical, 16)
+            HStack(spacing: 8) {
+                Text("Models")
+                    .font(.headline)
+                Spacer(minLength: 4)
+                if let activeProviderName = selectedProviderDisplayName {
+                    Text(activeProviderName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
             Divider()
+
             SpeechPipelinePickerView(
                 library: library,
                 selectionStorageValue: $selectionStorageValue,
-                title: "Choose a Speech Pipeline",
+                title: "Speech Pipeline",
                 confirmTitle: confirmTitle,
                 confirmDisabled: isConfirmDisabled,
+                showsHeader: false,
                 showsConfirmationFooter: false,
+                collapsesDiarizationDefaults: true,
                 systemOptions: systemOptions,
                 onSelectionConfirmed: { selection in
                     startListening(with: selection)
@@ -432,16 +489,76 @@ private struct CLSSmokeRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var diagnosticsColumn: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Diagnostics")
-                .font(.title2.weight(.semibold))
-                .padding(.horizontal, 20)
-                .padding(.vertical, 16)
+    private var selectedProviderDisplayName: String? {
+        if let loadedInfo {
+            return loadedInfo.backend.displayName
+        }
+        guard let selection = selectedSelection else { return nil }
+        if let option = systemOptions.first(where: { $0.selection == selection }) {
+            return option.displayName
+        }
+        if case .installed(let id) = selection {
+            return librarySnapshot.model(id: id.uuidString)?.displayName
+        }
+        return nil
+    }
+
+    private var workspaceDetail: some View {
+        VStack(spacing: 0) {
+            workspaceHeaderBar
             Divider()
-            diagnosticsContent
+            switch selectedWorkspaceTab {
+            case .live, .models:
+                liveWorkspace
+            case .file:
+                fileWorkspace
+            case .benchmark:
+                werWorkspace
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var workspaceHeaderBar: some View {
+        HStack(spacing: 12) {
+            Picker("Workspace", selection: $selectedWorkspaceTab) {
+                ForEach(CLSSmokeWorkspaceTab.desktopTabs) { tab in
+                    Text(tabLabel(for: tab)).tag(tab)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .fixedSize(horizontal: true, vertical: false)
+
+            Spacer(minLength: 8)
+
+            if let providerName = selectedProviderDisplayName {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(isListening ? Color.green : (isStarting || isFileTranscribing ? Color.accentColor : Color.secondary.opacity(0.45)))
+                        .frame(width: 7, height: 7)
+                    Text(providerName)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(CLSSmokePlatformColor.controlBackground)
+                .clipShape(Capsule())
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(CLSSmokePlatformColor.windowBackground)
+    }
+
+    private func tabLabel(for tab: CLSSmokeWorkspaceTab) -> String {
+        if tab == .benchmark, !modelBenchmarkRuns.isEmpty {
+            return "\(tab.displayName) (\(modelBenchmarkRuns.count))"
+        }
+        return tab.displayName
     }
 
     private var confirmTitle: String {
@@ -620,27 +737,34 @@ private struct CLSSmokeRootView: View {
         return "Reference: \(werReferenceWordCount) words"
     }
 
-    @ViewBuilder
-    private var diagnosticsContent: some View {
-#if os(macOS)
-        HStack(spacing: 0) {
-            diagnosticsControlsColumn
-
-            Divider()
-
-            liveTranscriptDebugPane
-                .frame(minWidth: 430, maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-#else
+    private var liveWorkspace: some View {
         VStack(spacing: 0) {
-            diagnosticsControlsColumn
+            liveControlStrip
             Divider()
             liveTranscriptDebugPane
-                .frame(height: 360)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-#endif
+    }
+
+    private var fileWorkspace: some View {
+        VStack(spacing: 0) {
+            fileControlStrip
+            Divider()
+            fileTranscriptCanvas
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var werWorkspace: some View {
+        ScrollView {
+            werPanel
+                .frame(maxWidth: 860, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(CLSSmokePlatformColor.textBackground)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var liveTranscriptEmptyStateMessage: String {
@@ -651,7 +775,7 @@ private struct CLSSmokeRootView: View {
         if isStarting {
             return "Starting \(input.displayName)..."
         }
-        return "Waiting for speech..."
+        return "Press Start Listening to transcribe live audio."
     }
 
     private var liveTranscriptDebugPane: some View {
@@ -660,6 +784,9 @@ private struct CLSSmokeRootView: View {
             snapshot: visibleTranscriptSnapshot,
             totalEventDescriptionCount: visibleEventDescriptionTotalCount,
             emptyStateMessage: liveTranscriptEmptyStateMessage,
+            showsEventStream: $showLiveLog,
+            showsEventStreamByDefault: false,
+            showsHeaderLogToggle: true,
             copyAllEventDescriptions: {
                 copyEventDescriptions(liveDiagnostics.eventDescriptions)
             },
@@ -669,66 +796,86 @@ private struct CLSSmokeRootView: View {
         )
     }
 
-    private var diagnosticsControlsColumn: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                sessionStatus
-                Divider()
-                fileTranscriptionPanel
-                Divider()
-                werPanel
-            }
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-        }
-        .background(CLSSmokePlatformColor.windowBackground)
-#if os(macOS)
-        .frame(minWidth: 360, idealWidth: 420, maxWidth: 500, maxHeight: .infinity)
-#else
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-#endif
-    }
-
-    private var sessionStatus: some View {
+    private var liveControlStrip: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Label(statusMessage, systemImage: statusTone.systemImageName)
-                    .foregroundStyle(statusTone.color)
-                    .lineLimit(3)
-
-                if isStarting {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-
-                Spacer()
-
-                if let loadedInfo {
-                    Text(loadedInfo.backend.displayName)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    if let selectedPipelineSelection {
-                        startListening(with: selectedPipelineSelection)
+                if isListening {
+                    Button {
+                        stopListening()
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
                     }
-                } label: {
-                    Label(confirmTitle, systemImage: isListening ? "arrow.clockwise" : "play.fill")
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                    Button {
+                        if let selectedPipelineSelection {
+                            startListening(with: selectedPipelineSelection)
+                        }
+                    } label: {
+                        Label("Restart", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(selectedSelection == nil || isConfirmDisabled)
+                    .fixedSize(horizontal: true, vertical: false)
+                } else if isStarting {
+                    Button {} label: {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Starting...")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(true)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                    Button {
+                        stopListening()
+                    } label: {
+                        Label("Cancel", systemImage: "xmark")
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    Button {
+                        if let selectedPipelineSelection {
+                            startListening(with: selectedPipelineSelection)
+                        }
+                    } label: {
+                        Label("Start Listening", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selectedSelection == nil || isConfirmDisabled)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(selectedSelection == nil || isConfirmDisabled)
+
+                if CLSSmokeLiveInput.allCases.count > 1 {
+                    Picker("Input", selection: liveInputBinding) {
+                        ForEach(CLSSmokeLiveInput.allCases) { input in
+                            Text(input.displayName)
+                                .tag(input)
+                                .disabled(input == .systemAudio && !systemAudioInputIsAvailable)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 210)
+                    .disabled(isStarting || isListening || isFileTranscribing)
+                }
 
                 Button {
-                    stopListening()
+                    showLiveOptionsPopover.toggle()
                 } label: {
-                    Label("Stop", systemImage: "stop.fill")
+                    Label("Options", systemImage: "slider.horizontal.3")
                 }
-                .disabled(!isStarting && !isListening)
+                .fixedSize(horizontal: true, vertical: false)
+                .popover(isPresented: $showLiveOptionsPopover, arrowEdge: .bottom) {
+                    liveOptionsPopoverContent
+                }
 
-                Spacer()
+                liveActiveOptionChips
+
+                Spacer(minLength: 4)
             }
 
             CLSSmokeLiveAudioMonitorSection(
@@ -742,95 +889,119 @@ private struct CLSSmokeRootView: View {
                 }
             )
 
-            liveInputSettings
-
-            liveRecordingStatus
-
-            vadSettings
-
-            if selectedLiveInput == .microphone {
-                MicrophonePermissionStatusView(status: microphoneStatus)
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
-    }
-
-    private var liveInputSettings: some View {
-        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
-                Text("Input")
-                    .font(.caption.weight(.semibold))
-                    .frame(width: 80, alignment: .leading)
+                Label(statusMessage, systemImage: statusTone.systemImageName)
+                    .font(.caption)
+                    .foregroundStyle(statusTone.color)
+                    .lineLimit(2)
 
-                Picker("Input", selection: liveInputBinding) {
-                    ForEach(CLSSmokeLiveInput.allCases) { input in
-                        Text(input.displayName)
-                            .tag(input)
-                            .disabled(input == .systemAudio && !systemAudioInputIsAvailable)
-                    }
+                Spacer(minLength: 8)
+
+                if let activeRecordingURL {
+                    Label(activeRecordingURL.lastPathComponent, systemImage: "record.circle")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.red)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 260)
-                .disabled(isStarting || isListening || isFileTranscribing)
             }
 
             if isSelectedLiveInputUnavailable {
                 Text("System audio input requires macOS 15 or newer.")
                     .font(.caption)
                     .foregroundStyle(.orange)
-                    .lineLimit(2)
             }
 
-            HStack(spacing: 10) {
-                Text("Recording")
-                    .font(.caption.weight(.semibold))
-                    .frame(width: 80, alignment: .leading)
-
-                Toggle("Record live audio", isOn: $recordLiveAudio)
-                    .modifier(CLSSmokePlatformCheckboxToggleStyle())
-                    .disabled(isStarting || isListening || isFileTranscribing)
-
-                Spacer(minLength: 8)
-
-                Button {
-                    openLiveRecordingsFolder()
-                } label: {
-                    Label("Open Folder", systemImage: "folder")
-                }
-                .controlSize(.small)
-            }
-
-            HStack(spacing: 10) {
-                Text("Diarization")
-                    .font(.caption.weight(.semibold))
-                    .frame(width: 80, alignment: .leading)
-
-                Toggle("Use live diarization", isOn: $useLiveDiarization)
-                    .modifier(CLSSmokePlatformCheckboxToggleStyle())
-                    .disabled(isStarting || isListening || isFileTranscribing)
+            if isForcedVADUnavailable {
+                Text(selectedVADAvailability.message)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
         }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(CLSSmokePlatformColor.windowBackground)
     }
 
     @ViewBuilder
-    private var liveRecordingStatus: some View {
-        if let activeRecordingURL {
-            Label(activeRecordingURL.path, systemImage: "record.circle")
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
+    private var liveActiveOptionChips: some View {
+        HStack(spacing: 6) {
+            if useLiveDiarization {
+                optionChip("Diarization", systemImage: "person.2")
+            }
+            if recordLiveAudio {
+                optionChip("Rec", systemImage: "record.circle")
+            }
+            if selectedStreamingSpeed != .balanced {
+                optionChip(selectedStreamingSpeed.displayName, systemImage: "gauge.medium")
+            }
+            if selectedVADMode != .disabled {
+                optionChip("VAD: \(selectedVADMode.displayName)", systemImage: "waveform.badge.magnifyingglass")
+            }
         }
     }
 
+    private func optionChip(_ title: String, systemImage: String) -> some View {
+        Button {
+            showLiveOptionsPopover = true
+        } label: {
+            Label(title, systemImage: systemImage)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(CLSSmokePlatformColor.controlBackground)
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var liveOptionsPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Live Options")
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Use live diarization", isOn: $useLiveDiarization)
+                    .modifier(CLSSmokePlatformCheckboxToggleStyle())
+                    .disabled(isStarting || isListening || isFileTranscribing)
+
+                HStack(spacing: 10) {
+                    Toggle("Record live audio", isOn: $recordLiveAudio)
+                        .modifier(CLSSmokePlatformCheckboxToggleStyle())
+                        .disabled(isStarting || isListening || isFileTranscribing)
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        openLiveRecordingsFolder()
+                    } label: {
+                        Label("Open Folder", systemImage: "folder")
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            Divider()
+
+            vadSettings
+
+            if selectedLiveInput == .microphone {
+                Divider()
+                MicrophonePermissionStatusView(status: microphoneStatus)
+            }
+        }
+        .padding(16)
+        .frame(width: 380)
+    }
+
     private var vadSettings: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Text("Speed")
                     .font(.caption.weight(.semibold))
-                    .frame(width: 80, alignment: .leading)
+                    .frame(width: 74, alignment: .leading)
 
                 Picker("Speed", selection: streamingSpeedBinding) {
                     ForEach(CLSSmokeStreamingSpeed.allCases) { speed in
@@ -839,14 +1010,13 @@ private struct CLSSmokeRootView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 300)
                 .disabled(isStarting || isListening || isFileTranscribing)
             }
 
             HStack(spacing: 10) {
                 Text("Model VAD")
                     .font(.caption.weight(.semibold))
-                    .frame(width: 80, alignment: .leading)
+                    .frame(width: 74, alignment: .leading)
 
                 Picker("Model VAD", selection: vadModeBinding) {
                     ForEach(CLSSmokeVADMode.allCases) { mode in
@@ -855,14 +1025,13 @@ private struct CLSSmokeRootView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 300)
                 .disabled(isStarting || isListening || isFileTranscribing)
             }
 
             HStack(spacing: 10) {
                 Text("Sensitivity")
                     .font(.caption.weight(.semibold))
-                    .frame(width: 80, alignment: .leading)
+                    .frame(width: 74, alignment: .leading)
 
                 Picker("Sensitivity", selection: vadSensitivityBinding) {
                     ForEach(CLSSmokeVADSensitivity.allCases) { sensitivity in
@@ -871,89 +1040,60 @@ private struct CLSSmokeRootView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 240)
                 .disabled(isStarting || isListening || isFileTranscribing || selectedVADMode == .disabled)
             }
 
             Text(selectedVADAvailability.message)
                 .font(.caption)
                 .foregroundStyle(isForcedVADUnavailable ? .orange : .secondary)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private var fileTranscriptionPanel: some View {
+    private var fileControlStrip: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                Label("File Transcription", systemImage: "doc.text.magnifyingglass")
-                    .font(.headline)
+            HStack(spacing: 12) {
+                fileDropTarget
 
-                if isFileTranscribing {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-
-                Spacer()
-
-                Button {
-                    chooseAudioFile()
-                } label: {
-                    Label("Pick File", systemImage: "folder")
-                }
-                .disabled(isFileTranscribing || isStarting)
-
-                if isFileTranscribing {
-                    Button {
-                        cancelFileTranscription()
-                    } label: {
-                        Label("Cancel", systemImage: "xmark.circle")
+                VStack(alignment: .trailing, spacing: 8) {
+                    if isFileTranscribing {
+                        Button {
+                            cancelFileTranscription()
+                        } label: {
+                            Label("Cancel", systemImage: "xmark.circle")
+                                .frame(minWidth: 104)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                    } else {
+                        Button {
+                            startFileTranscription()
+                        } label: {
+                            Label("Transcribe", systemImage: "text.quote")
+                                .frame(minWidth: 104)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(selectedFileURL == nil || isStarting)
                     }
-                } else {
+
                     Button {
-                        startFileTranscription()
+                        chooseAudioFile()
                     } label: {
-                        Label("Transcribe", systemImage: "text.quote")
+                        Label("Pick File", systemImage: "folder")
+                            .frame(minWidth: 104)
                     }
-                    .disabled(selectedFileURL == nil || isStarting)
+                    .disabled(isFileTranscribing || isStarting)
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
 
-            fileDiarizationSettings
-
-            fileDropTarget
-
-            Label(fileStatusMessage, systemImage: fileStatusTone.systemImageName)
-                .font(.callout)
-                .foregroundStyle(fileStatusTone.color)
-                .lineLimit(2)
-
-            if let fileTranscript {
-                fileTranscriptResult(fileTranscript, analysisResult: fileAnalysisResult)
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 14)
-        .background(CLSSmokePlatformColor.windowBackground)
-    }
-
-    private var fileDiarizationSettings: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Text("Diarization")
-                    .font(.caption.weight(.semibold))
-                    .frame(width: 80, alignment: .leading)
-
+            HStack(spacing: 16) {
                 Toggle("Diarize speakers", isOn: $useFileDiarization)
                     .modifier(CLSSmokePlatformCheckboxToggleStyle())
                     .disabled(isFileTranscribing || isStarting)
-            }
+                    .fixedSize(horizontal: true, vertical: false)
 
-            if useFileDiarization {
-                HStack(spacing: 10) {
-                    Text("Speakers")
-                        .font(.caption.weight(.semibold))
-                        .frame(width: 80, alignment: .leading)
-
+                if useFileDiarization {
                     Picker("Speaker count", selection: fileDiarizationSpeakerCountModeBinding) {
                         ForEach(CLSSmokeDiarizationSpeakerCountMode.allCases) { mode in
                             Text(mode.displayName).tag(mode)
@@ -961,200 +1101,248 @@ private struct CLSSmokeRootView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(maxWidth: 260)
+                    .frame(width: 210)
                     .disabled(isFileTranscribing || isStarting)
+
+                    fileDiarizationInlineSpeakerSteppers
                 }
 
-                fileDiarizationSpeakerCountControls
+                Spacer(minLength: 4)
+            }
+
+            HStack(spacing: 8) {
+                if isFileTranscribing {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Label(fileStatusMessage, systemImage: fileStatusTone.systemImageName)
+                    .font(.caption)
+                    .foregroundStyle(fileStatusTone.color)
+                    .lineLimit(2)
             }
         }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(CLSSmokePlatformColor.windowBackground)
     }
 
     @ViewBuilder
-    private var fileDiarizationSpeakerCountControls: some View {
+    private var fileDiarizationInlineSpeakerSteppers: some View {
         switch selectedFileDiarizationSpeakerCountMode {
         case .automatic:
             EmptyView()
         case .exact:
-            HStack(spacing: 10) {
-                Text("")
-                    .frame(width: 80, alignment: .leading)
-
-                Stepper(
-                    value: fileDiarizationExactSpeakerCountBinding,
-                    in: Self.diarizationSpeakerCountBounds
-                ) {
-                    Text("Exact \(selectedFileDiarizationExactSpeakerCount)")
-                        .font(.caption.monospaced())
-                }
-                .disabled(isFileTranscribing || isStarting)
+            Stepper(
+                value: fileDiarizationExactSpeakerCountBinding,
+                in: Self.diarizationSpeakerCountBounds
+            ) {
+                Text("Exact \(selectedFileDiarizationExactSpeakerCount)")
+                    .font(.caption.monospacedDigit())
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(isFileTranscribing || isStarting)
         case .range:
             let range = selectedFileDiarizationSpeakerRange
-            HStack(alignment: .top, spacing: 10) {
-                Text("")
-                    .frame(width: 80, alignment: .leading)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Stepper(
-                        value: fileDiarizationMinimumSpeakerCountBinding,
-                        in: Self.diarizationSpeakerCountBounds
-                    ) {
-                        Text("Min \(range.minimum)")
-                            .font(.caption.monospaced())
-                    }
-
-                    Stepper(
-                        value: fileDiarizationMaximumSpeakerCountBinding,
-                        in: Self.diarizationSpeakerCountBounds
-                    ) {
-                        Text("Max \(range.maximum)")
-                            .font(.caption.monospaced())
-                    }
+            HStack(spacing: 10) {
+                Stepper(
+                    value: fileDiarizationMinimumSpeakerCountBinding,
+                    in: Self.diarizationSpeakerCountBounds
+                ) {
+                    Text("Min \(range.minimum)")
+                        .font(.caption.monospacedDigit())
                 }
-                .disabled(isFileTranscribing || isStarting)
+                .fixedSize(horizontal: true, vertical: false)
+
+                Stepper(
+                    value: fileDiarizationMaximumSpeakerCountBinding,
+                    in: Self.diarizationSpeakerCountBounds
+                ) {
+                    Text("Max \(range.maximum)")
+                        .font(.caption.monospacedDigit())
+                }
+                .fixedSize(horizontal: true, vertical: false)
             }
+            .disabled(isFileTranscribing || isStarting)
+        }
+    }
+
+    @ViewBuilder
+    private var fileTranscriptCanvas: some View {
+        if let fileTranscript {
+            fileTranscriptResult(fileTranscript, analysisResult: fileAnalysisResult)
+        } else {
+            VStack(spacing: 10) {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.system(size: 32, weight: .light))
+                    .foregroundStyle(.tertiary)
+                Text(selectedFileURL == nil ? "Pick or drop an audio or movie file to transcribe." : "Ready to transcribe \(selectedFileURL?.lastPathComponent ?? "file").")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(CLSSmokePlatformColor.textBackground)
         }
     }
 
     private var werPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("WER Reference", systemImage: "chart.bar.doc.horizontal")
-                    .font(.headline)
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("WER Reference", systemImage: "chart.bar.doc.horizontal")
+                        .font(.headline)
 
-                Spacer()
+                    Spacer()
 
-                if !werReports.isEmpty || !modelBenchmarkRuns.isEmpty {
-                    Button {
-                        werHypotheses.removeAll(keepingCapacity: true)
-                        werReports.removeAll(keepingCapacity: true)
-                        modelBenchmarkRuns.removeAll(keepingCapacity: true)
-                    } label: {
-                        Label("Clear", systemImage: "trash")
+                    Text(werReferenceSummaryText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(werReferenceWordCount > 0 ? Color.secondary : Color.orange)
+
+                    if !werReports.isEmpty || !modelBenchmarkRuns.isEmpty {
+                        Button {
+                            werHypotheses.removeAll(keepingCapacity: true)
+                            werReports.removeAll(keepingCapacity: true)
+                            modelBenchmarkRuns.removeAll(keepingCapacity: true)
+                        } label: {
+                            Label("Clear Runs", systemImage: "trash")
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
-            }
 
-            TextEditor(text: $werReferenceText)
-                .font(.system(.caption, design: .monospaced))
-                .frame(height: 74)
-                .scrollContentBackground(.hidden)
-                .background(CLSSmokePlatformColor.textBackground)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-
-            HStack(spacing: 12) {
-                Text(werReferenceSummaryText)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(werReferenceWordCount > 0 ? Color.secondary : Color.orange)
+                TextEditor(text: $werReferenceText)
+                    .font(.system(.callout, design: .monospaced))
+                    .frame(height: 140)
+                    .padding(6)
+                    .scrollContentBackground(.hidden)
+                    .background(CLSSmokePlatformColor.controlBackground)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+                    }
 
                 if let currentTranscriptWERReport {
-                    Text("Current \(currentTranscriptWERReport.summaryText)")
+                    Label("Current transcript: \(currentTranscriptWERReport.summaryText)", systemImage: "checkmark.seal")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                } else if werReferenceWordCount > 0 {
+                    Text("Waiting for visible or completed transcript text.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Paste reference text to measure Word Error Rate across live and file runs.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
             if !werReports.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(CLSSmokeWERApproach.allCases) { approach in
-                        if let report = werReports[approach] {
-                            HStack {
-                                Text(approach.displayName)
-                                    .font(.caption.weight(.semibold))
-                                    .frame(width: 92, alignment: .leading)
-                                Text(report.summaryText)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                Spacer()
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Latest by Mode")
+                        .font(.subheadline.weight(.semibold))
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(CLSSmokeWERApproach.allCases) { approach in
+                            if let report = werReports[approach] {
+                                HStack {
+                                    Text(approach.displayName)
+                                        .font(.callout.weight(.medium))
+                                        .frame(width: 110, alignment: .leading)
+                                    Text(report.summaryText)
+                                        .font(.callout.monospaced())
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                }
                             }
                         }
                     }
+                    .padding(12)
+                    .background(CLSSmokePlatformColor.controlBackground)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
-            } else if werReferenceWordCount > 0 && currentTranscriptWERReport == nil {
-                Text("Waiting for visible or completed transcript text.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if werReferenceWordCount == 0 {
-                Text("Paste original text to compare the current transcript and completed runs.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             if !modelBenchmarkRuns.isEmpty {
-                Divider()
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Model Comparison")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline.weight(.semibold))
 
-                    ForEach(modelBenchmarkRuns) { run in
-                        let runWER = werReferenceWordCount > 0
-                            ? CLSSmokeWERCalculator.report(
-                                referenceText: werReferenceText,
-                                hypothesisText: run.hypothesisText
-                            )
-                            : nil
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(run.key.modelDisplayName)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                Text(run.key.approach.displayName)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                    VStack(spacing: 0) {
+                        ForEach(Array(modelBenchmarkRuns.enumerated()), id: \.element.id) { index, run in
+                            let runWER = werReferenceWordCount > 0
+                                ? CLSSmokeWERCalculator.report(
+                                    referenceText: werReferenceText,
+                                    hypothesisText: run.hypothesisText
+                                )
+                                : nil
+
+                            if index > 0 {
+                                Divider()
+                            }
+
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(run.key.modelDisplayName)
+                                        .font(.callout.weight(.medium))
+                                        .lineLimit(1)
+                                    HStack(spacing: 8) {
+                                        Text(run.key.approach.displayName)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        if run.wordTimestampCount > 0 {
+                                            Text("\(run.wordTimestampCount) words")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+
                                 Spacer()
+
                                 if let speed = run.speedSummaryText {
                                     Text(speed)
-                                        .font(.caption2.monospaced())
+                                        .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
-                            }
-                            HStack(spacing: 8) {
+
                                 if let runWER {
                                     Text(runWER.summaryText)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                                if run.wordTimestampCount > 0 {
-                                    Text("\(run.wordTimestampCount) word timestamps")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.primary)
                                 }
                             }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
                         }
                     }
+                    .background(CLSSmokePlatformColor.controlBackground)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
-        .background(CLSSmokePlatformColor.windowBackground)
+        .padding(20)
     }
 
     private var fileDropTarget: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Image(systemName: "waveform")
-                    .font(.title3)
-                    .foregroundStyle(isFileDropTargeted ? Color.accentColor : Color.secondary)
+        HStack(spacing: 12) {
+            Image(systemName: selectedFileURL == nil ? "arrow.down.doc" : "waveform")
+                .font(.title3)
+                .foregroundStyle(isFileDropTargeted ? Color.accentColor : Color.secondary)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(selectedFileURL?.lastPathComponent ?? "No file selected")
-                        .font(.callout.weight(.semibold))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(selectedFileURL?.lastPathComponent ?? "Drop an audio or movie file here")
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
-                    Text("MP3, WAV, M4A, MP4, MOV, CAF, AIFF, FLAC")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer()
+                Text("MP3, WAV, M4A, MP4, MOV, CAF, AIFF, FLAC")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
+
+            Spacer(minLength: 4)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -1183,27 +1371,41 @@ private struct CLSSmokeRootView: View {
         _ transcript: Transcript,
         analysisResult: SpeechAnalysisResult?
     ) -> some View {
-        let transcriptText = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let turns = LiveTranscriptTurn.turns(from: transcript.segments)
         let diarization = analysisResult?.diarization
         let diagnostics = analysisResult?.diagnostics ?? []
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 14) {
-                fileMetric("Segments", "\(transcript.segments.count)")
-                if let diarization {
-                    fileMetric("Speakers", "\(diarization.speakers.count)")
-                    fileMetric("Turns", "\(diarization.turns.count)")
-                }
-                if let duration = transcript.duration {
-                    fileMetric("Audio", Self.formatDuration(duration))
-                }
-                if let processingDuration = fileProcessingDuration {
-                    fileMetric("Elapsed", Self.formatDuration(processingDuration))
-                    if let audioDuration = transcript.duration, audioDuration > 0 {
-                        fileMetric("RTF", String(format: "%.2f", processingDuration / audioDuration))
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Label("Transcript", systemImage: "text.quote")
+                    .font(.headline)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Text(fileMetricsSummary(transcript: transcript, diarization: diarization))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 8)
+
+                if !transcript.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        copyToPasteboard(transcript.text)
+                        recentlyCopiedFileTranscript = true
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_400_000_000)
+                            recentlyCopiedFileTranscript = false
+                        }
+                    } label: {
+                        Label(
+                            recentlyCopiedFileTranscript ? "Copied" : "Copy",
+                            systemImage: recentlyCopiedFileTranscript ? "checkmark" : "doc.on.doc"
+                        )
                     }
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
-                Spacer()
 
                 if analysisResult != nil {
                     Button {
@@ -1215,48 +1417,65 @@ private struct CLSSmokeRootView: View {
                         Label("Export ZIP", systemImage: "square.and.arrow.up")
                     }
                     .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+
+            Divider()
 
             ScrollView {
-                Text(transcriptText.isEmpty ? "No transcript text returned." : transcript.text)
-                    .font(.system(size: 15))
-                    .lineSpacing(3)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .foregroundStyle(transcriptText.isEmpty ? Color.secondary : Color.primary)
-                    .padding(10)
+                SpeakerTranscriptTurnsView(
+                    turns: turns,
+                    emptyStateMessage: "No transcript text returned."
+                )
+                .padding(.horizontal, 24)
+                .padding(.vertical, 18)
             }
-            .frame(minHeight: 72, maxHeight: 130)
-            .background(CLSSmokePlatformColor.textBackground)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if !diagnostics.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Analysis Diagnostics", systemImage: "list.bullet.rectangle")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-
-                    Text(diagnostics.map(Self.describeDiagnostic).joined(separator: "\n"))
-                        .font(.system(.caption, design: .monospaced))
-                        .lineLimit(5)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .foregroundStyle(.secondary)
+                Divider()
+                DisclosureGroup("Analysis Diagnostics (\(diagnostics.count))", isExpanded: $showFileDiagnostics) {
+                    ScrollView {
+                        Text(diagnostics.map(Self.describeDiagnostic).joined(separator: "\n"))
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 6)
+                    }
+                    .frame(maxHeight: 120)
                 }
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(CLSSmokePlatformColor.windowBackground)
             }
         }
+        .background(CLSSmokePlatformColor.textBackground)
     }
 
-    private func fileMetric(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.caption.monospaced())
-                .lineLimit(1)
+    private func fileMetricsSummary(
+        transcript: Transcript,
+        diarization: DiarizationResult?
+    ) -> String {
+        var parts: [String] = ["\(transcript.segments.count) segs"]
+        if let diarization {
+            parts.append("\(diarization.speakers.count) spk")
+            parts.append("\(diarization.turns.count) turns")
         }
+        if let duration = transcript.duration {
+            parts.append(LiveTranscriptTurn.formatTimestamp(duration))
+        }
+        if let processingDuration = fileProcessingDuration {
+            parts.append("in \(Self.formatDuration(processingDuration))s")
+            if let audioDuration = transcript.duration, audioDuration > 0 {
+                parts.append(String(format: "%.2f×", processingDuration / audioDuration))
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func switchLiveInputAndRestart(to targetInput: CLSSmokeLiveInput) {
@@ -2810,6 +3029,45 @@ private struct CLSSmokeLiveAudioMonitorSection: View {
                     )
                 }
             }
+        }
+    }
+}
+
+private enum CLSSmokeWorkspaceTab: String, CaseIterable, Identifiable {
+    case live
+    case file
+    case benchmark
+    case models
+
+    static var desktopTabs: [CLSSmokeWorkspaceTab] {
+        [.live, .file, .benchmark]
+    }
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .live:
+            return "Live"
+        case .file:
+            return "File"
+        case .benchmark:
+            return "WER"
+        case .models:
+            return "Models"
+        }
+    }
+
+    var systemImageName: String {
+        switch self {
+        case .live:
+            return "waveform.and.mic"
+        case .file:
+            return "doc.text.magnifyingglass"
+        case .benchmark:
+            return "chart.bar.doc.horizontal"
+        case .models:
+            return "shippingbox"
         }
     }
 }
