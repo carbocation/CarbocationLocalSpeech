@@ -152,17 +152,20 @@ public struct SpeakerTranscriptTurnsView: View {
     public var volatileText: String
     public var volatileHasAttributedSpeaker: Bool
     public var emptyStateMessage: String
+    public var emptyStateDetail: String?
 
     public init(
         turns: [LiveTranscriptTurn],
         volatileText: String = "",
         volatileHasAttributedSpeaker: Bool = false,
-        emptyStateMessage: String = "Waiting for speech..."
+        emptyStateMessage: String = "Waiting for speech...",
+        emptyStateDetail: String? = nil
     ) {
         self.turns = turns
         self.volatileText = volatileText
         self.volatileHasAttributedSpeaker = volatileHasAttributedSpeaker
         self.emptyStateMessage = emptyStateMessage
+        self.emptyStateDetail = emptyStateDetail
     }
 
     private var showsSpeakerBadges: Bool {
@@ -173,15 +176,23 @@ public struct SpeakerTranscriptTurnsView: View {
         if turns.isEmpty && volatileText.isEmpty {
             VStack(spacing: 8) {
                 Image(systemName: "waveform")
-                    .font(.system(size: 28, weight: .light))
+                    .font(.system(size: 24, weight: .light))
                     .foregroundStyle(.tertiary)
                 Text(emptyStateMessage)
-                    .font(.callout)
+                    .font(.callout.weight(.medium))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                if let emptyStateDetail, !emptyStateDetail.isEmpty {
+                    Text(emptyStateDetail)
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 440)
+                }
             }
-            .frame(maxWidth: .infinity, minHeight: 160, alignment: .center)
-            .padding(.vertical, 32)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.top, 28)
+            .padding(.bottom, 16)
         } else {
             LazyVStack(alignment: .leading, spacing: 14) {
                 ForEach(turns) { turn in
@@ -258,9 +269,11 @@ public struct LiveTranscriptDebugView: View {
     private var totalEventDescriptionCount: Int?
     private var copyAllEventDescriptions: (() -> Void)?
     private var copyTranscriptAction: (() -> Void)?
+    private var clearTranscriptAction: (() -> Void)?
     private var transcriptEvents: [TranscriptEvent]
     private var snapshot: LiveTranscriptDebugSnapshot?
     private var emptyStateMessage: String
+    private var emptyStateDetail: String?
     private var externalShowsEventStream: Binding<Bool>?
     private var showsHeaderLogToggle: Bool
     @State private var internalShowsEventStream: Bool
@@ -272,6 +285,7 @@ public struct LiveTranscriptDebugView: View {
         events: [TranscriptEvent],
         transcriptEvents: [TranscriptEvent]? = nil,
         emptyStateMessage: String = "Waiting for speech...",
+        emptyStateDetail: String? = nil,
         showsEventStreamByDefault: Bool = true
     ) {
         self.events = events
@@ -279,9 +293,11 @@ public struct LiveTranscriptDebugView: View {
         self.totalEventDescriptionCount = nil
         self.copyAllEventDescriptions = nil
         self.copyTranscriptAction = nil
+        self.clearTranscriptAction = nil
         self.transcriptEvents = transcriptEvents ?? events
         self.snapshot = nil
         self.emptyStateMessage = emptyStateMessage
+        self.emptyStateDetail = emptyStateDetail
         self.externalShowsEventStream = nil
         self.showsHeaderLogToggle = true
         self._internalShowsEventStream = State(initialValue: showsEventStreamByDefault)
@@ -292,20 +308,24 @@ public struct LiveTranscriptDebugView: View {
         snapshot: LiveTranscriptDebugSnapshot,
         totalEventDescriptionCount: Int? = nil,
         emptyStateMessage: String = "Waiting for speech...",
+        emptyStateDetail: String? = nil,
         showsEventStream: Binding<Bool>? = nil,
         showsEventStreamByDefault: Bool = true,
         showsHeaderLogToggle: Bool = true,
         copyAllEventDescriptions: (() -> Void)? = nil,
-        copyTranscript: (() -> Void)? = nil
+        copyTranscript: (() -> Void)? = nil,
+        clearTranscript: (() -> Void)? = nil
     ) {
         self.events = []
         self.eventDescriptions = eventDescriptions
         self.totalEventDescriptionCount = totalEventDescriptionCount
         self.copyAllEventDescriptions = copyAllEventDescriptions
         self.copyTranscriptAction = copyTranscript
+        self.clearTranscriptAction = clearTranscript
         self.transcriptEvents = []
         self.snapshot = snapshot
         self.emptyStateMessage = emptyStateMessage
+        self.emptyStateDetail = emptyStateDetail
         self.externalShowsEventStream = showsEventStream
         self.showsHeaderLogToggle = showsHeaderLogToggle
         self._internalShowsEventStream = State(initialValue: showsEventStreamByDefault)
@@ -361,6 +381,16 @@ public struct LiveTranscriptDebugView: View {
                 Spacer(minLength: 8)
 
                 if snapshot.hasTranscriptText {
+                    if let clearTranscriptAction {
+                        Button {
+                            clearTranscriptAction()
+                        } label: {
+                            Label("Clear", systemImage: "trash")
+                        }
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+
                     Button {
                         if let copyTranscriptAction {
                             copyTranscriptAction()
@@ -406,7 +436,8 @@ public struct LiveTranscriptDebugView: View {
                         turns: snapshot.stableTurns,
                         volatileText: snapshot.volatileLiveBubbleText,
                         volatileHasAttributedSpeaker: snapshot.volatileHasAttributedSpeaker,
-                        emptyStateMessage: emptyStateMessage
+                        emptyStateMessage: emptyStateMessage,
+                        emptyStateDetail: emptyStateDetail
                     )
                     .padding(.horizontal, 24)
                     .padding(.vertical, 18)
@@ -434,6 +465,8 @@ public struct LiveTranscriptDebugView: View {
         var parts: [String] = []
         if snapshot.segmentCount > 0 {
             parts.append("\(snapshot.segmentCount) segs")
+        } else if snapshot.processedDuration != nil {
+            parts.append("No speech")
         }
         if let processedDuration = snapshot.processedDuration {
             parts.append(LiveTranscriptTurn.formatTimestamp(processedDuration))
@@ -636,6 +669,17 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
     private var latestStableTimeRange: String?
     private var stableDisplayLastIdentity: DisplaySpeakerIdentity?
     private var volatileTimeRange: String?
+    private var volatileSegments: [TranscriptSegment] = []
+    private var archivedTurns: [LiveTranscriptTurn] = []
+    private var archivedStableText = ""
+    private var archivedStableDisplayText = ""
+    private var archivedSegmentCount = 0
+    private var archivedProcessedDuration: TimeInterval = 0
+    private var archivedLastIdentity: DisplaySpeakerIdentity?
+    private var archivedLatestStableText: String?
+    private var archivedLatestStableDisplayText: String?
+    private var archivedLatestStableTimeRange: String?
+    private var sessionEpoch = 0
 
     private static let stableDisplayCharacterLimit = 1_500
     private static let volatileDisplayCharacterLimit = 700
@@ -725,12 +769,46 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
         !volatileText.isEmpty
     }
 
+    /// Archives the transcript captured so far so a restarted stream (for example after
+    /// switching between Microphone and System Audio) preserves prior turns instead of
+    /// clearing the transcript pane.
+    public mutating func beginNewSessionPreservingTranscript() {
+        if !volatileSegments.isEmpty {
+            let offsetVolatileSegments = Self.offsetSegments(volatileSegments, by: archivedProcessedDuration)
+            for segment in offsetVolatileSegments {
+                let text = Self.trim(segment.text)
+                guard !text.isEmpty else { continue }
+                appendStableText(text, speaker: segment.speaker)
+                appendStableTurn(segment: segment, text: text, timeOffset: 0)
+                segmentCount += 1
+                applyLatestStableSegment(segment, text: text)
+            }
+        }
+
+        archivedTurns = stableTurns
+        archivedStableText = stableText
+        archivedStableDisplayText = stableDisplayText
+        archivedSegmentCount = segmentCount
+        archivedProcessedDuration = max(
+            archivedProcessedDuration,
+            processedDuration ?? 0,
+            stableTurns.last?.endTime ?? 0
+        )
+        archivedLastIdentity = stableDisplayLastIdentity
+        archivedLatestStableText = latestStableText
+        archivedLatestStableDisplayText = latestStableDisplayText
+        archivedLatestStableTimeRange = latestStableTimeRange
+        sessionEpoch += 1
+        stableSnapshotSignature = StableSnapshotSignature()
+        applyVolatileTranscript(nil)
+    }
+
     public mutating func apply(_ event: TranscriptEvent) {
         switch event {
         case .snapshot(let snapshot):
             apply(snapshot)
         case .progress(let progress):
-            processedDuration = progress.processedDuration
+            processedDuration = archivedProcessedDuration + progress.processedDuration
         case .stats(let stats):
             realTimeFactor = stats.realTimeFactor
         case .completed(let transcript):
@@ -765,19 +843,46 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
             return (segment, text)
         }
 
-        stableText = nonEmptySegments.map(\.text).joined(separator: " ")
-        stableDisplayText = Self.displayText(for: nonEmptySegments, characterLimit: Self.stableDisplayCharacterLimit)
-        stableTurns = LiveTranscriptTurn.turns(from: segments)
-        segmentCount = nonEmptySegments.count
+        let currentStableText = nonEmptySegments.map(\.text).joined(separator: " ")
+        if archivedStableText.isEmpty {
+            stableText = currentStableText
+        } else if currentStableText.isEmpty {
+            stableText = archivedStableText
+        } else {
+            stableText = archivedStableText + " " + currentStableText
+        }
+
+        if archivedStableDisplayText.isEmpty {
+            stableDisplayText = Self.displayText(for: nonEmptySegments, characterLimit: Self.stableDisplayCharacterLimit)
+        } else if nonEmptySegments.isEmpty {
+            stableDisplayText = archivedStableDisplayText
+        } else {
+            let currentDisplayText = Self.displayText(
+                for: nonEmptySegments,
+                initialPreviousIdentity: archivedLastIdentity,
+                characterLimit: Self.stableDisplayCharacterLimit
+            )
+            stableDisplayText = Self.displayText(
+                archivedStableDisplayText + " " + currentDisplayText,
+                characterLimit: Self.stableDisplayCharacterLimit
+            )
+        }
+
+        stableTurns = archivedTurns + Self.turnsForSession(
+            segments,
+            epoch: sessionEpoch,
+            timeOffset: archivedProcessedDuration
+        )
+        segmentCount = archivedSegmentCount + nonEmptySegments.count
         stableSnapshotSignature = signature
-        stableDisplayLastIdentity = nonEmptySegments.last.map { Self.displayIdentity(for: $0.segment.speaker) }
+        stableDisplayLastIdentity = nonEmptySegments.last.map { Self.displayIdentity(for: $0.segment.speaker) } ?? archivedLastIdentity
 
         if let latest = nonEmptySegments.last {
-            applyLatestStableSegment(latest.segment, text: latest.text)
+            applyLatestStableSegment(latest.segment, text: latest.text, timeOffset: archivedProcessedDuration)
         } else {
-            latestStableText = nil
-            latestStableDisplayText = nil
-            latestStableTimeRange = nil
+            latestStableText = archivedLatestStableText
+            latestStableDisplayText = archivedLatestStableDisplayText
+            latestStableTimeRange = archivedLatestStableTimeRange
         }
     }
 
@@ -807,18 +912,23 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
             guard !text.isEmpty else { continue }
 
             appendStableText(text, speaker: segment.speaker)
-            if segment.speaker != nil, stableTurns.last?.speaker == nil, stableTurns.count >= 2 {
+            let currentSessionTurnCount = stableTurns.count - archivedTurns.count
+            if segment.speaker != nil, currentSessionTurnCount >= 2, stableTurns.last?.speaker == nil {
                 // Newly attributed segment may bridge a preceding short unattributed gap.
                 shouldRebuildTurns = true
             } else {
-                appendStableTurn(segment: segment, text: text)
+                appendStableTurn(segment: segment, text: text, timeOffset: archivedProcessedDuration)
             }
             appendedNonEmptyCount += 1
-            applyLatestStableSegment(segment, text: text)
+            applyLatestStableSegment(segment, text: text, timeOffset: archivedProcessedDuration)
         }
 
         if shouldRebuildTurns {
-            stableTurns = LiveTranscriptTurn.turns(from: segments)
+            stableTurns = archivedTurns + Self.turnsForSession(
+                segments,
+                epoch: sessionEpoch,
+                timeOffset: archivedProcessedDuration
+            )
         }
 
         segmentCount += appendedNonEmptyCount
@@ -826,19 +936,26 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
         return true
     }
 
-    private mutating func appendStableTurn(segment: TranscriptSegment, text: String) {
-        if var last = stableTurns.last, last.speaker == segment.speaker {
+    private mutating func appendStableTurn(
+        segment: TranscriptSegment,
+        text: String,
+        timeOffset: TimeInterval
+    ) {
+        let startTime = segment.startTime + timeOffset
+        let endTime = max(segment.startTime, segment.endTime) + timeOffset
+        let currentSessionTurnCount = stableTurns.count - archivedTurns.count
+        if currentSessionTurnCount > 0, var last = stableTurns.last, last.speaker == segment.speaker {
             last.text += " " + text
-            last.endTime = max(last.endTime, segment.endTime)
+            last.endTime = max(last.endTime, endTime)
             stableTurns[stableTurns.count - 1] = last
         } else {
             stableTurns.append(LiveTranscriptTurn(
-                id: "turn-\(stableTurns.count)",
+                id: Self.turnID(epoch: sessionEpoch, index: currentSessionTurnCount),
                 speaker: segment.speaker,
                 speakerLabel: segment.speaker.map(LiveTranscriptTurn.displayName(for:)),
                 text: text,
-                startTime: segment.startTime,
-                endTime: max(segment.startTime, segment.endTime)
+                startTime: startTime,
+                endTime: endTime
             ))
         }
     }
@@ -859,15 +976,19 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
         stableDisplayLastIdentity = identity
     }
 
-    private mutating func applyLatestStableSegment(_ segment: TranscriptSegment, text: String) {
+    private mutating func applyLatestStableSegment(
+        _ segment: TranscriptSegment,
+        text: String,
+        timeOffset: TimeInterval = 0
+    ) {
         latestStableText = text
         latestStableDisplayText = Self.displayText(
             Self.labeledText(text, identity: Self.displayIdentity(for: segment.speaker), previousIdentity: nil),
             characterLimit: Self.latestDisplayCharacterLimit
         )
         latestStableTimeRange = Self.formatTimeRange(
-            start: segment.startTime,
-            end: segment.endTime
+            start: segment.startTime + timeOffset,
+            end: segment.endTime + timeOffset
         )
     }
 
@@ -877,6 +998,7 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
             volatileDisplayText = ""
             volatileHasAttributedSpeaker = false
             volatileTimeRange = nil
+            volatileSegments = []
             return
         }
 
@@ -887,6 +1009,7 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
             volatileDisplayText = ""
             volatileHasAttributedSpeaker = false
             volatileTimeRange = nil
+            volatileSegments = []
             return
         }
 
@@ -894,7 +1017,54 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
         volatileText = displaySegments.map(\.text).joined(separator: " ")
         volatileHasAttributedSpeaker = segments.contains { $0.speaker != nil }
         volatileDisplayText = Self.displayText(for: displaySegments, characterLimit: Self.volatileDisplayCharacterLimit)
-        volatileTimeRange = Self.formatTimeRange(start: first.startTime, end: last.endTime)
+        volatileTimeRange = Self.formatTimeRange(
+            start: first.startTime + archivedProcessedDuration,
+            end: last.endTime + archivedProcessedDuration
+        )
+        volatileSegments = segments
+    }
+
+    private static func turnID(epoch: Int, index: Int) -> String {
+        epoch == 0 ? "turn-\(index)" : "epoch-\(epoch)-turn-\(index)"
+    }
+
+    private static func offsetSegments(_ segments: [TranscriptSegment], by offset: TimeInterval) -> [TranscriptSegment] {
+        guard offset > 0 else { return segments }
+        return segments.map { segment in
+            let offsetWords: [TranscriptWord] = segment.words.map { word in
+                TranscriptWord(
+                    id: word.id,
+                    text: word.text,
+                    startTime: word.startTime + offset,
+                    endTime: word.endTime + offset,
+                    confidence: word.confidence,
+                    speaker: word.speaker
+                )
+            }
+            return TranscriptSegment(
+                id: segment.id,
+                text: segment.text,
+                startTime: segment.startTime + offset,
+                endTime: segment.endTime + offset,
+                words: offsetWords,
+                speaker: segment.speaker,
+                confidence: segment.confidence
+            )
+        }
+    }
+
+    private static func turnsForSession(
+        _ segments: [TranscriptSegment],
+        epoch: Int,
+        timeOffset: TimeInterval
+    ) -> [LiveTranscriptTurn] {
+        let baseTurns = LiveTranscriptTurn.turns(from: offsetSegments(segments, by: timeOffset))
+        guard epoch > 0 else { return baseTurns }
+        return baseTurns.enumerated().map { index, turn in
+            var copy = turn
+            copy.id = turnID(epoch: epoch, index: index)
+            return copy
+        }
     }
 
     private static func trim(_ text: String) -> String {
@@ -911,9 +1081,10 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
 
     private static func displayText(
         for segments: [(segment: TranscriptSegment, text: String)],
+        initialPreviousIdentity: DisplaySpeakerIdentity? = nil,
         characterLimit: Int
     ) -> String {
-        var previousIdentity: DisplaySpeakerIdentity?
+        var previousIdentity = initialPreviousIdentity
         let text = segments.map { item in
             let identity = displayIdentity(for: item.segment.speaker)
             let labeled = labeledText(item.text, identity: identity, previousIdentity: previousIdentity)

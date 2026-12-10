@@ -264,6 +264,17 @@ public actor FluidAudioStreamingSpeakerDiarizer: CarbocationLocalSpeech.Streamin
         }
     }
 
+    public func isInstalled(backend: StreamingDiarizationBackend = .automatic) -> Bool {
+        switch backend {
+        case .automatic:
+            return sortformerSessionFactory != nil || lseendSessionFactory != nil
+        case .sortformer:
+            return sortformerSessionFactory != nil
+        case .lsEEND:
+            return lseendSessionFactory != nil
+        }
+    }
+
     public func installModels(
         backend: StreamingDiarizationBackend = .automatic,
         onProgress: @escaping @Sendable (FluidAudioModelInstallProgress) -> Void = { _ in }

@@ -691,4 +691,51 @@ final class CarbocationLocalSpeechUITests: XCTestCase {
         }
         XCTAssertEqual(incremental.stableTurns, turns)
     }
+
+    func testLiveTranscriptDebugSnapshotPreservesTranscriptAcrossInputSwitchSessionRestart() {
+        let speaker0 = SpeakerID(rawValue: "speaker_0")
+        let speaker1 = SpeakerID(rawValue: "speaker_1")
+
+        var snapshot = LiveTranscriptDebugSnapshot()
+        snapshot.apply(.progress(TranscriptionProgress(processedDuration: 4.5)))
+        snapshot.apply(StreamingTranscriptSnapshot(
+            stable: Transcript(segments: [
+                TranscriptSegment(text: "Testing microphone speech.", startTime: 0.2, endTime: 2.0, speaker: speaker0)
+            ]),
+            volatile: Transcript(segments: [
+                TranscriptSegment(text: "Switching now", startTime: 2.2, endTime: 3.1, speaker: speaker0)
+            ])
+        ))
+
+        // Switch input mid-session: prior committed + trailing volatile text should be archived.
+        snapshot.beginNewSessionPreservingTranscript()
+
+        XCTAssertEqual(snapshot.stableText, "Testing microphone speech. Switching now")
+        XCTAssertEqual(snapshot.volatileText, "")
+        XCTAssertEqual(snapshot.stableTurns.count, 1)
+        XCTAssertEqual(snapshot.segmentCount, 2)
+
+        // New input starts with empty stable segments and 2s of silence: prior speech must stay visible.
+        snapshot.apply(.progress(TranscriptionProgress(processedDuration: 2.0)))
+        snapshot.apply(StreamingTranscriptSnapshot(stable: Transcript(segments: []), volatile: nil))
+
+        XCTAssertEqual(snapshot.stableText, "Testing microphone speech. Switching now")
+        XCTAssertEqual(snapshot.stableTurns.count, 1)
+        XCTAssertEqual(snapshot.processedDuration ?? -1, 6.5, accuracy: 0.001)
+
+        // New speech arrives from the second input: starts a distinct turn with offset timestamps and unique ID.
+        snapshot.apply(StreamingTranscriptSnapshot(
+            stable: Transcript(segments: [
+                TranscriptSegment(text: "Desktop video audio.", startTime: 2.1, endTime: 4.0, speaker: speaker1)
+            ]),
+            volatile: nil
+        ))
+
+        XCTAssertEqual(snapshot.stableText, "Testing microphone speech. Switching now Desktop video audio.")
+        XCTAssertEqual(snapshot.segmentCount, 3)
+        XCTAssertEqual(snapshot.stableTurns.count, 2)
+        XCTAssertNotEqual(snapshot.stableTurns[0].id, snapshot.stableTurns[1].id)
+        XCTAssertEqual(snapshot.stableTurns[1].text, "Desktop video audio.")
+        XCTAssertEqual(snapshot.stableTurns[1].startTime, 6.6, accuracy: 0.001)
+    }
 }

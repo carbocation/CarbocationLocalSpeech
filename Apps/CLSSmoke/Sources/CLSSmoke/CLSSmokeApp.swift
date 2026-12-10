@@ -242,6 +242,7 @@ private struct CLSSmokeRootView: View {
     @State private var visibleTranscriptSnapshot = LiveTranscriptDebugSnapshot()
     @State private var microphoneStatus = MicrophonePermissionHelper.authorizationStatus()
     @State private var loadedInfo: LocalSpeechLoadedModelInfo?
+    @State private var loadedStreamingDiarizerSelection: DiarizationModelSelection?
     @State private var statusMessage = "Select a provider, then start listening."
     @State private var statusTone = CLSSmokeStatusTone.secondary
     @State private var isStarting = false
@@ -626,7 +627,16 @@ private struct CLSSmokeRootView: View {
     private var liveInputBinding: Binding<CLSSmokeLiveInput> {
         Binding(
             get: { selectedLiveInput },
-            set: { liveInputStorageValue = $0.rawValue }
+            set: { newValue in
+                let previous = selectedLiveInput
+                guard newValue != .systemAudio || systemAudioInputIsAvailable else {
+                    return
+                }
+                liveInputStorageValue = newValue.rawValue
+                if isListening, newValue != previous {
+                    switchLiveInputAndRestart(to: newValue)
+                }
+            }
         )
     }
 
@@ -704,7 +714,39 @@ private struct CLSSmokeRootView: View {
         if isStarting {
             return "Starting \(input.displayName)..."
         }
-        return "Press Start Listening to transcribe live audio."
+        if visibleTranscriptSnapshot.processedDuration != nil {
+            return "No speech captured from \(input.displayName)."
+        }
+        return "Ready to transcribe \(input.displayName)."
+    }
+
+    private var liveTranscriptEmptyStateDetail: String? {
+        let input = activeListeningInput ?? selectedLiveInput
+        if isStarting {
+            return nil
+        }
+        if isListening {
+            switch input {
+            case .microphone:
+                return "Speak into your microphone, or switch to System Audio above for desktop playback."
+            case .systemAudio:
+                return "Captures audio playing from apps and videos — your microphone is off. Switch to Microphone above to transcribe your voice."
+            }
+        }
+        if visibleTranscriptSnapshot.processedDuration != nil {
+            switch input {
+            case .systemAudio:
+                return "System Audio only captures desktop playback (apps and videos), not your microphone. Play desktop audio or switch to Microphone above, then press Start Listening."
+            case .microphone:
+                return "Check your microphone input or switch to System Audio above for desktop playback, then press Start Listening."
+            }
+        }
+        switch input {
+        case .systemAudio:
+            return "Captures desktop playback audio (apps and videos). Press Start Listening to begin."
+        case .microphone:
+            return "Captures your microphone. Press Start Listening to begin."
+        }
     }
 
     private var liveTranscriptDebugPane: some View {
@@ -713,6 +755,7 @@ private struct CLSSmokeRootView: View {
             snapshot: visibleTranscriptSnapshot,
             totalEventDescriptionCount: visibleEventDescriptionTotalCount,
             emptyStateMessage: liveTranscriptEmptyStateMessage,
+            emptyStateDetail: liveTranscriptEmptyStateDetail,
             showsEventStream: $showLiveLog,
             showsEventStreamByDefault: false,
             showsHeaderLogToggle: true,
@@ -721,6 +764,9 @@ private struct CLSSmokeRootView: View {
             },
             copyTranscript: {
                 copyTranscript(liveDiagnostics.transcriptSnapshot)
+            },
+            clearTranscript: (isListening || isStarting) ? nil : {
+                resetTranscriptDiagnostics()
             }
         )
     }
@@ -784,7 +830,7 @@ private struct CLSSmokeRootView: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .frame(width: 210)
-                    .disabled(isStarting || isListening || isFileTranscribing)
+                    .disabled(isStarting || isFileTranscribing)
                 }
 
                 Button {
@@ -1397,12 +1443,17 @@ private struct CLSSmokeRootView: View {
             stopListening()
             return
         }
-        startListening(with: selectedPipelineSelection, liveInputOverride: targetInput)
+        startListening(
+            with: selectedPipelineSelection,
+            liveInputOverride: targetInput,
+            preserveTranscript: true
+        )
     }
 
     private func startListening(
         with selection: SpeechPipelineSelection,
-        liveInputOverride: CLSSmokeLiveInput? = nil
+        liveInputOverride: CLSSmokeLiveInput? = nil,
+        preserveTranscript: Bool = false
     ) {
         let storedSelectionValue = selection.storageValue
         selectionStorageValue = storedSelectionValue
@@ -1432,13 +1483,24 @@ private struct CLSSmokeRootView: View {
         activeSessionID = sessionID
         activeListeningInput = liveInput
         activeRecordingURL = nil
-        loadedInfo = nil
+        if !preserveTranscript {
+            loadedInfo = nil
+        }
         audioInputMonitorStore.reset()
-        resetTranscriptDiagnostics()
+        if preserveTranscript {
+            cancelDeferredTranscriptDisplayRefresh()
+            liveDiagnostics.transcriptSnapshot.beginNewSessionPreservingTranscript()
+            visibleTranscriptSnapshot = liveDiagnostics.transcriptSnapshot
+            resetDiagnosticThrottleState()
+        } else {
+            resetTranscriptDiagnostics()
+        }
         isStarting = true
         isListening = false
         statusTone = .secondary
-        statusMessage = "Preparing selected provider..."
+        statusMessage = preserveTranscript
+            ? "Switching to \(liveInput.displayName)..."
+            : "Preparing selected provider..."
 
         transcriptionTask = Task {
             await stoppedFileTask?.value
@@ -1472,6 +1534,7 @@ private struct CLSSmokeRootView: View {
 
         if unloadProvider {
             loadedInfo = nil
+            loadedStreamingDiarizerSelection = nil
             Task {
                 await LocalSpeechEngine.shared.unload()
             }
@@ -1553,17 +1616,30 @@ private struct CLSSmokeRootView: View {
 
             if let streamingPlan = plan.streamingDiarization,
                let streamingSelection = plan.selection.diarization.streaming {
-                statusMessage = "Installing \(streamingPlan.displayName)..."
-                let streamingDiarizer = try await diarizationModelManager.installStreamingDiarizer(
-                    selection: streamingSelection,
-                    onProgress: { progress in
-                        Task { @MainActor in
-                            guard activeSessionID == id else { return }
-                            statusMessage = "Installing \(streamingPlan.displayName): \(Self.formatDiarizationInstallProgress(progress))"
+                let streamingDiarizerReady: Bool
+                if loadedStreamingDiarizerSelection == streamingSelection,
+                   let existing = await LocalSpeechEngine.shared.activeStreamingDiarizer() as? FluidAudioStreamingSpeakerDiarizer,
+                   let backend = Self.streamingDiarizationBackend(for: streamingSelection) {
+                    streamingDiarizerReady = await existing.isInstalled(backend: backend)
+                } else {
+                    streamingDiarizerReady = false
+                }
+
+                if !streamingDiarizerReady {
+                    statusMessage = "Loading \(streamingPlan.displayName)..."
+                    let streamingDiarizer = try await diarizationModelManager.installStreamingDiarizer(
+                        selection: streamingSelection,
+                        onProgress: { progress in
+                            Task { @MainActor in
+                                guard activeSessionID == id else { return }
+                                statusMessage = "Installing \(streamingPlan.displayName): \(Self.formatDiarizationInstallProgress(progress))"
+                            }
                         }
-                    }
-                )
-                await LocalSpeechEngine.shared.registerStreamingDiarizer(streamingDiarizer)
+                    )
+                    guard activeSessionID == id else { return }
+                    await LocalSpeechEngine.shared.registerStreamingDiarizer(streamingDiarizer)
+                    loadedStreamingDiarizerSelection = streamingSelection
+                }
                 appendEvent(.diagnostic(TranscriptionDiagnostic(
                     source: "smoke.diarization",
                     message: "live=\(streamingPlan.displayName) selection=\(streamingSelection.storageValue)"
@@ -1634,18 +1710,19 @@ private struct CLSSmokeRootView: View {
                 }
             }
 
-            await finishLiveRecording(recordingContext)
+            await finishLiveRecording(recordingContext, sessionID: id)
             guard activeSessionID == id else { return }
             finishSession(id: id, message: "Listening completed.", tone: .secondary)
         } catch is CancellationError {
-            await finishLiveRecording(recordingContext)
+            await finishLiveRecording(recordingContext, sessionID: id)
             finishSession(id: id, message: "Stopped.", tone: .secondary)
         } catch {
             if let recordingContext {
                 logLiveRecordingFailure(error, context: recordingContext)
             }
-            await finishLiveRecording(recordingContext)
+            await finishLiveRecording(recordingContext, sessionID: id)
             guard activeSessionID == id else { return }
+            loadedStreamingDiarizerSelection = nil
             await LocalSpeechEngine.shared.unload()
             finishSession(id: id, message: error.localizedDescription, tone: .error)
         }
@@ -1720,7 +1797,7 @@ private struct CLSSmokeRootView: View {
         CLSSmokeConsoleDiagnostics.log("recording \(message) path=\(context.fileURL.path)")
     }
 
-    private func finishLiveRecording(_ context: CLSSmokeLiveRecordingContext?) async {
+    private func finishLiveRecording(_ context: CLSSmokeLiveRecordingContext?, sessionID: UUID) async {
         guard let context else { return }
         defer {
             if activeRecordingURL == context.fileURL {
@@ -1728,28 +1805,35 @@ private struct CLSSmokeRootView: View {
             }
         }
 
+        let shouldAppendDiagnostic = activeSessionID == nil || activeSessionID == sessionID
         do {
             if let summary = try await context.recorder.finish() {
                 let message = "finished file=\(summary.fileURL.lastPathComponent) duration=\(Self.formatDuration(summary.duration)) frames=\(summary.frameCount) sampleRate=\(Int(summary.sampleRate)) channels=\(summary.channelCount)"
-                appendEvent(.diagnostic(TranscriptionDiagnostic(
-                    source: "smoke.recording",
-                    message: message
-                )))
+                if shouldAppendDiagnostic {
+                    appendEvent(.diagnostic(TranscriptionDiagnostic(
+                        source: "smoke.recording",
+                        message: message
+                    )))
+                }
                 CLSSmokeConsoleDiagnostics.log("recording \(message) path=\(summary.fileURL.path)")
             } else {
                 let message = "empty file=\(context.fileURL.lastPathComponent)"
-                appendEvent(.diagnostic(TranscriptionDiagnostic(
-                    source: "smoke.recording",
-                    message: message
-                )))
+                if shouldAppendDiagnostic {
+                    appendEvent(.diagnostic(TranscriptionDiagnostic(
+                        source: "smoke.recording",
+                        message: message
+                    )))
+                }
                 CLSSmokeConsoleDiagnostics.log("recording \(message) path=\(context.fileURL.path)")
             }
         } catch {
             let message = "finishFailed file=\(context.fileURL.lastPathComponent) error=\(error.localizedDescription)"
-            appendEvent(.diagnostic(TranscriptionDiagnostic(
-                source: "smoke.recording",
-                message: message
-            )))
+            if shouldAppendDiagnostic {
+                appendEvent(.diagnostic(TranscriptionDiagnostic(
+                    source: "smoke.recording",
+                    message: message
+                )))
+            }
             CLSSmokeConsoleDiagnostics.log("recording \(message) path=\(context.fileURL.path)")
         }
     }
