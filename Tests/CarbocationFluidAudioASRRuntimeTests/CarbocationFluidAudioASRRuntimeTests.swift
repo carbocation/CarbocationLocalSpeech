@@ -309,6 +309,44 @@ final class CarbocationFluidAudioASRRuntimeTests: XCTestCase {
         XCTAssertNil(currentAfterUnload)
     }
 
+    func testResolvedStreamingOptionsUseResponsiveCoreMLCadence() {
+        let balancedNemotron = FluidAudioASREngine.resolvedStreamingOptions(
+            for: StreamingTranscriptionOptions(strategy: .balanced),
+            model: .nemotronUnified
+        )
+        if case .contextualRollingBuffer(let maxDuration, let updateInterval, let finalSilenceDelay) = balancedNemotron.emulation.window {
+            XCTAssertEqual(maxDuration, 15.0)
+            XCTAssertEqual(updateInterval, 0.55)
+            XCTAssertEqual(finalSilenceDelay, 0.55)
+        } else {
+            XCTFail("Expected contextualRollingBuffer for Nemotron Unified")
+        }
+
+        let fastParakeet = FluidAudioASREngine.resolvedStreamingOptions(
+            for: StreamingTranscriptionOptions(strategy: .lowestLatency),
+            model: .parakeetTDTv3
+        )
+        if case .contextualRollingBuffer(let maxDuration, let updateInterval, let finalSilenceDelay) = fastParakeet.emulation.window {
+            XCTAssertEqual(maxDuration, 8.0)
+            XCTAssertEqual(updateInterval, 0.35)
+            XCTAssertEqual(finalSilenceDelay, 0.45)
+        } else {
+            XCTFail("Expected contextualRollingBuffer for Parakeet TDT v3")
+        }
+
+        let balancedCohere = FluidAudioASREngine.resolvedStreamingOptions(
+            for: StreamingTranscriptionOptions(strategy: .balanced),
+            model: .cohereTranscribe2Nano
+        )
+        if case .contextualRollingBuffer(let maxDuration, let updateInterval, let finalSilenceDelay) = balancedCohere.emulation.window {
+            XCTAssertEqual(maxDuration, 15.0)
+            XCTAssertEqual(updateInterval, 1.0)
+            XCTAssertEqual(finalSilenceDelay, 0.65)
+        } else {
+            XCTFail("Expected contextualRollingBuffer for Cohere Transcribe 2 Nano")
+        }
+    }
+
     func testMockBackedNativeEOUStreamingEmitsPartialsCommitsEOUAndHandlesRecovery() async throws {
         let session = MockNativeEOUSession(steps: [
             FluidAudioNativeStreamingStep(partialText: "good"),

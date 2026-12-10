@@ -1,4 +1,4 @@
-import CarbocationLocalSpeech
+@_spi(Internal) import CarbocationLocalSpeech
 import XCTest
 
 final class AudioInputSilenceMonitorTests: XCTestCase {
@@ -80,5 +80,124 @@ final class AudioInputSilenceMonitorTests: XCTestCase {
         XCTAssertNil(monitor.latestLevel)
         XCTAssertNil(monitor.silentSince)
         XCTAssertEqual(monitor.continuousSilenceDuration, 0)
+    }
+
+    func testNoVADContextualRollingFlushesPendingTailWordOnPauseAndStopsRedundantSilentDecodes() async throws {
+        // 3s of speech followed by 5s of quiet pause (16 x 0.5s chunks).
+        let audio = AsyncThrowingStream<AudioChunk, Error> { continuation in
+            Task {
+                for index in 0..<16 {
+                    let amplitude: Float = index < 6 ? 0.05 : 0.001
+                    continuation.yield(AudioChunk(
+                        samples: Array(repeating: amplitude, count: 8_000),
+                        sampleRate: 16_000,
+                        channelCount: 1,
+                        startTime: TimeInterval(index) * 0.5,
+                        duration: 0.5
+                    ))
+                    try? await Task.sleep(nanoseconds: 15_000_000)
+                }
+                continuation.finish()
+            }
+        }
+
+        let backend = SpeechBackendDescriptor(kind: .mock, displayName: "Mock")
+        let options = StreamingTranscriptionOptions(
+            transcription: TranscriptionOptions(
+                timestampMode: .words,
+                voiceActivityDetection: .disabled
+            ),
+            commitment: .localAgreement(iterations: 2),
+            strategy: .balanced,
+            implementation: .emulated,
+            emulation: EmulatedStreamingOptions(
+                window: .contextualRollingBuffer(maxDuration: 15.0, updateInterval: 1.0, finalSilenceDelay: 0.6)
+            )
+        )
+
+        actor CallTracker {
+            var count = 0
+            func next() -> Int {
+                count += 1
+                return count
+            }
+        }
+        let tracker = CallTracker()
+
+        var events: [TranscriptEvent] = []
+        let stream = SpeechChunkStreamingPipeline.stream(
+            audio: audio,
+            backend: backend,
+            options: options,
+            transcribeTimedResult: { chunk, _ in
+                let callIndex = await tracker.next()
+                let words: [SpeechChunkStreamingPipeline.StreamingAlignmentWord]
+                let text: String
+                switch callIndex {
+                case 1:
+                    text = "Everything is working now"
+                    words = [
+                        .init(text: "Everything", startTime: 0.1, endTime: 0.4),
+                        .init(text: "is", startTime: 0.4, endTime: 0.5),
+                        .init(text: "working", startTime: 0.5, endTime: 0.8),
+                        .init(text: "now", startTime: 0.8, endTime: 1.0)
+                    ]
+                case 2:
+                    text = "Everything is working now I am"
+                    words = [
+                        .init(text: "Everything", startTime: 0.1, endTime: 0.4),
+                        .init(text: "is", startTime: 0.4, endTime: 0.5),
+                        .init(text: "working", startTime: 0.5, endTime: 0.8),
+                        .init(text: "now", startTime: 0.8, endTime: 1.0),
+                        .init(text: "I", startTime: 1.1, endTime: 1.3),
+                        .init(text: "am", startTime: 1.3, endTime: 1.6)
+                    ]
+                case 3:
+                    text = "Everything is working now I am delighted."
+                    words = [
+                        .init(text: "Everything", startTime: 0.1, endTime: 0.4),
+                        .init(text: "is", startTime: 0.4, endTime: 0.5),
+                        .init(text: "working", startTime: 0.5, endTime: 0.8),
+                        .init(text: "now", startTime: 0.8, endTime: 1.0),
+                        .init(text: "I", startTime: 1.1, endTime: 1.3),
+                        .init(text: "am", startTime: 1.3, endTime: 1.6),
+                        .init(text: "delighted.", startTime: 2.1, endTime: 2.8)
+                    ]
+                default:
+                    // Subsequent passes during pause return empty segments (simulating scrolled silence).
+                    return .init(transcript: Transcript(segments: []))
+                }
+                return .init(
+                    transcript: Transcript(segments: [
+                        TranscriptSegment(text: text, startTime: 0, endTime: chunk.audio.duration)
+                    ]),
+                    alignmentWords: words
+                )
+            }
+        )
+
+        for try await event in stream {
+            events.append(event)
+        }
+
+        let totalDecodes = await tracker.count
+        XCTAssertTrue(events.contains { event in
+            if case .diagnostic(let diagnostic) = event {
+                return diagnostic.message.hasPrefix("contextual_silence_flush=")
+            }
+            return false
+        })
+
+        // Verify "delighted." committed cleanly before completion with volatile cleared!
+        XCTAssertTrue(events.contains { event in
+            if case .snapshot(let snapshot) = event {
+                return snapshot.stable.text.contains("delighted.")
+                    && (snapshot.volatile?.text.isEmpty ?? true)
+            }
+            return false
+        })
+
+        // 3 speech decodes + at most 1 endpoint decode on pause — NOT 8+ decodes during 5s of silence!
+        XCTAssertLessThanOrEqual(totalDecodes, 4)
     }
 }

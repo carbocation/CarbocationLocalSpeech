@@ -264,6 +264,7 @@ private struct CLSSmokeRootView: View {
     @AppStorage("CLSSmoke.selectedSpeechModelSelection") private var selectionStorageValue = SpeechSystemModelID.appleSpeech.rawValue
     @AppStorage("CLSSmoke.vadMode") private var vadModeStorageValue = CLSSmokeVADMode.automatic.rawValue
     @AppStorage("CLSSmoke.vadSensitivity") private var vadSensitivityStorageValue = CLSSmokeVADSensitivity.medium.rawValue
+    @AppStorage("CLSSmoke.streamingSpeed") private var streamingSpeedStorageValue = CLSSmokeStreamingSpeed.balanced.rawValue
     @AppStorage("CLSSmoke.liveInput") private var liveInputStorageValue = CLSSmokeLiveInput.microphone.rawValue
     @AppStorage("CLSSmoke.recordLiveAudio") private var recordLiveAudio = false
     @AppStorage("CLSSmoke.useLiveDiarization") private var useLiveDiarization = false
@@ -296,6 +297,7 @@ private struct CLSSmokeRootView: View {
     @State private var lastLoggedVoiceActivityState: VoiceActivityState?
     @State private var lastLoggedProgressDuration: TimeInterval?
     @State private var lastTranscriptProgressDuration: TimeInterval?
+    @State private var lastDiarizationDiagnosticMessage: String?
     @State private var selectedFileURL: URL?
     @State private var scopedFileAccessURL: URL?
     @State private var fileTranscript: Transcript?
@@ -322,8 +324,8 @@ private struct CLSSmokeRootView: View {
     private let maximumRetainedEvents = 1_000
     private let retainedEventTrimBatchSize = 100
     private let visibleEventLineLimit = 50
-    private let eventDisplayUpdateInterval: TimeInterval = 0.25
-    private let transcriptDisplayUpdateInterval: TimeInterval = 0.25
+    private let eventDisplayUpdateInterval: TimeInterval = 0.10
+    private let transcriptDisplayUpdateInterval: TimeInterval = 0.05
     private let currentTranscriptWERUpdateInterval: TimeInterval = 1.0
     private let diagnosticLogThrottleInterval: TimeInterval = 1.0
     private let transcriptMetricThrottleInterval: TimeInterval = 1.0
@@ -561,6 +563,17 @@ private struct CLSSmokeRootView: View {
                     fileDiarizationMinimumSpeakerCount = count
                 }
             }
+        )
+    }
+
+    private var selectedStreamingSpeed: CLSSmokeStreamingSpeed {
+        CLSSmokeStreamingSpeed(rawValue: streamingSpeedStorageValue) ?? .balanced
+    }
+
+    private var streamingSpeedBinding: Binding<CLSSmokeStreamingSpeed> {
+        Binding(
+            get: { selectedStreamingSpeed },
+            set: { streamingSpeedStorageValue = $0.rawValue }
         )
     }
 
@@ -842,6 +855,22 @@ private struct CLSSmokeRootView: View {
 
     private var vadSettings: some View {
         VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text("Speed")
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 80, alignment: .leading)
+
+                Picker("Speed", selection: streamingSpeedBinding) {
+                    ForEach(CLSSmokeStreamingSpeed.allCases) { speed in
+                        Text(speed.displayName).tag(speed)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 300)
+                .disabled(isStarting || isListening || isFileTranscribing)
+            }
+
             HStack(spacing: 10) {
                 Text("Model VAD")
                     .font(.caption.weight(.semibold))
@@ -1278,6 +1307,7 @@ private struct CLSSmokeRootView: View {
             .storageValue
         let vadMode = selectedVADMode
         let vadSensitivity = selectedVADSensitivity
+        let streamingSpeed = selectedStreamingSpeed
         let vadAvailability = vadAvailability(for: selection.transcription)
         let liveInput = liveInputOverride ?? selectedLiveInput
         guard liveInput != .systemAudio || systemAudioInputIsAvailable else {
@@ -1315,7 +1345,8 @@ private struct CLSSmokeRootView: View {
                 selectionStorageValue: sessionSelectionValue,
                 liveInput: liveInput,
                 vadMode: vadMode,
-                vadSensitivity: vadSensitivity
+                vadSensitivity: vadSensitivity,
+                streamingSpeed: streamingSpeed
             )
         }
     }
@@ -1355,7 +1386,8 @@ private struct CLSSmokeRootView: View {
         selectionStorageValue: String,
         liveInput: CLSSmokeLiveInput,
         vadMode: CLSSmokeVADMode,
-        vadSensitivity: CLSSmokeVADSensitivity
+        vadSensitivity: CLSSmokeVADSensitivity,
+        streamingSpeed: CLSSmokeStreamingSpeed
     ) async {
         var recordingContext: CLSSmokeLiveRecordingContext?
         do {
@@ -1475,7 +1507,7 @@ private struct CLSSmokeRootView: View {
                                 sensitivity: vadSensitivity.runtimeSensitivity
                             )
                         ),
-                        strategy: .balanced
+                        strategy: streamingSpeed.runtimeStrategy
                     ),
                     diarization: streamingDiarizationRequest(for: plan.selection.diarization.streaming),
                     backlogPolicy: .dropDiarization
@@ -2211,10 +2243,14 @@ private struct CLSSmokeRootView: View {
         case .transcription(let transcriptEvent):
             appendEvent(transcriptEvent)
         case .diarization(let snapshot):
-            appendEvent(.diagnostic(TranscriptionDiagnostic(
-                source: "smoke.diarization",
-                message: Self.diarizationSnapshotDescription(snapshot)
-            )))
+            let description = Self.diarizationSnapshotDescription(snapshot)
+            if description != lastDiarizationDiagnosticMessage {
+                lastDiarizationDiagnosticMessage = description
+                appendEvent(.diagnostic(TranscriptionDiagnostic(
+                    source: "smoke.diarization",
+                    message: description
+                )))
+            }
         case .speakerAttributedSnapshot(let snapshot):
             appendEvent(.snapshot(snapshot))
         case .completed(let result):
@@ -2645,6 +2681,7 @@ private struct CLSSmokeRootView: View {
         lastLoggedVoiceActivityState = nil
         lastLoggedProgressDuration = nil
         lastTranscriptProgressDuration = nil
+        lastDiarizationDiagnosticMessage = nil
     }
 
     private func resetTranscriptDiagnostics() {
@@ -2730,6 +2767,36 @@ private struct CLSSmokeVADAvailability: Hashable {
 private struct CLSSmokeLiveRecordingContext {
     var fileURL: URL
     var recorder: AudioChunkFileRecorder
+}
+
+private enum CLSSmokeStreamingSpeed: String, CaseIterable, Identifiable {
+    case fast
+    case balanced
+    case accurate
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .fast:
+            return "Fast"
+        case .balanced:
+            return "Balanced"
+        case .accurate:
+            return "Accurate"
+        }
+    }
+
+    var runtimeStrategy: StreamingTranscriptionStrategy {
+        switch self {
+        case .fast:
+            return .lowestLatency
+        case .balanced:
+            return .balanced
+        case .accurate:
+            return .accurate
+        }
+    }
 }
 
 private enum CLSSmokeLiveInput: String, CaseIterable, Identifiable {

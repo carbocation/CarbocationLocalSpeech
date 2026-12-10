@@ -115,7 +115,7 @@ public struct LiveTranscriptDebugView: View {
             }
             .frame(minHeight: 0, maxHeight: .infinity)
 
-            if let latestText = snapshot.latestDisplayText {
+            if let latestText = snapshot.liveFooterDisplayText {
                 Divider()
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Label(snapshot.hasVolatileText ? "Live" : "Latest", systemImage: snapshot.hasVolatileText ? "waveform" : "checkmark.circle")
@@ -146,7 +146,7 @@ public struct LiveTranscriptDebugView: View {
 
     @ViewBuilder private func transcriptText(_ snapshot: LiveTranscriptDebugSnapshot) -> some View {
         let stableText = snapshot.stableDisplayText
-        let volatileText = snapshot.volatileDisplayText
+        let volatileText = snapshot.volatileLiveBubbleText
 
         if stableText.isEmpty && volatileText.isEmpty {
             Text(emptyStateMessage)
@@ -356,6 +356,7 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
     public private(set) var volatileText = ""
     public private(set) var stableDisplayText = ""
     public private(set) var volatileDisplayText = ""
+    public private(set) var volatileHasAttributedSpeaker = false
     public private(set) var processedDuration: TimeInterval?
     public private(set) var realTimeFactor: Double?
     public private(set) var segmentCount = 0
@@ -420,6 +421,26 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
             return volatileDisplayText
         }
 
+        return latestStableDisplayText
+    }
+
+    /// Clean live volatile text for rendering in the streaming transcript bubble:
+    /// omits the unattributed `[?]` prefix while a phrase is still volatile so text
+    /// flows smoothly until speaker attribution or final commitment locks in.
+    public var volatileLiveBubbleText: String {
+        guard !volatileText.isEmpty else { return "" }
+        if volatileHasAttributedSpeaker {
+            return volatileDisplayText
+        }
+        return Self.displayText(volatileText, characterLimit: Self.volatileDisplayCharacterLimit)
+    }
+
+    public var liveFooterDisplayText: String? {
+        if !volatileText.isEmpty {
+            return volatileHasAttributedSpeaker
+                ? volatileDisplayText
+                : Self.displayText(volatileText, characterLimit: Self.latestDisplayCharacterLimit)
+        }
         return latestStableDisplayText
     }
 
@@ -556,6 +577,7 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
         guard let transcript else {
             volatileText = ""
             volatileDisplayText = ""
+            volatileHasAttributedSpeaker = false
             volatileTimeRange = nil
             return
         }
@@ -565,12 +587,14 @@ public struct LiveTranscriptDebugSnapshot: Equatable {
               let last = segments.last else {
             volatileText = ""
             volatileDisplayText = ""
+            volatileHasAttributedSpeaker = false
             volatileTimeRange = nil
             return
         }
 
         let displaySegments = segments.map { (segment: $0, text: Self.trim($0.text)) }
         volatileText = displaySegments.map(\.text).joined(separator: " ")
+        volatileHasAttributedSpeaker = segments.contains { $0.speaker != nil }
         volatileDisplayText = Self.displayText(for: displaySegments, characterLimit: Self.volatileDisplayCharacterLimit)
         volatileTimeRange = Self.formatTimeRange(start: first.startTime, end: last.endTime)
     }

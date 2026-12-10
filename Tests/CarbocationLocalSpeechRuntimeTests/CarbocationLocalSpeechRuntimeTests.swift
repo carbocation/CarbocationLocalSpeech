@@ -1316,6 +1316,51 @@ final class CarbocationLocalSpeechRuntimeTests: XCTestCase {
         XCTAssertTrue(didTerminate)
     }
 
+    func testStreamingAnalyzerDeduplicatesIdenticalDiarizationSnapshots() async throws {
+        let speaker = SpeakerID(rawValue: "speaker_0")
+        let transcript = Transcript(segments: [
+            TranscriptSegment(text: "hello world", startTime: 0.0, endTime: 1.0)
+        ])
+        let repeatedDiarization = StreamingDiarizationSnapshot(stable: DiarizationResult(
+            turns: [SpeakerTurn(speaker: speaker, startTime: 0.0, endTime: 1.0)],
+            speakers: [Speaker(id: speaker)],
+            duration: 1.0
+        ))
+        let analyzer = LocalSpeechAnalyzer(
+            transcriber: RecordingStreamingTranscriber(
+                recorder: AudioChunkRecorder(),
+                events: [
+                    .snapshot(StreamingTranscriptSnapshot(stable: transcript)),
+                    .completed(transcript)
+                ]
+            ),
+            streamingDiarizer: MockStreamingSpeakerDiarizer(snapshots: [
+                repeatedDiarization,
+                repeatedDiarization,
+                repeatedDiarization,
+                repeatedDiarization
+            ])
+        )
+
+        let stream = analyzer.stream(
+            audio: pacedTestAudioChunks(startTimes: [0.0, 0.1, 0.2]),
+            options: StreamingSpeechAnalysisOptions(
+                diarization: StreamingDiarizationRequest(attributionJitterBufferDelay: 0)
+            )
+        )
+
+        var attributedSnapshots: [StreamingTranscriptSnapshot] = []
+        for try await event in stream {
+            if case .speakerAttributedSnapshot(let snapshot) = event {
+                attributedSnapshots.append(snapshot)
+            }
+        }
+
+        // Identical repeated diarization snapshots must not spam duplicate speakerAttributedSnapshot events.
+        XCTAssertLessThanOrEqual(attributedSnapshots.count, 2)
+        XCTAssertEqual(attributedSnapshots.last?.stable.segments.first?.speaker, speaker)
+    }
+
     func testEngineRegistersDiarizerForAnalyzerConstruction() async {
         let engine = LocalSpeechEngine()
         let speaker = SpeakerID(rawValue: "A")

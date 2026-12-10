@@ -601,4 +601,35 @@ final class CarbocationLocalSpeechUITests: XCTestCase {
         XCTAssertEqual(banner.actionTitle, "Switch to Microphone")
         _ = debugView
     }
+
+    func testLiveTranscriptDebugSnapshotOmitsUnattributedPrefixInLiveBubble() {
+        let unattributed = LiveTranscriptDebugSnapshot(events: [
+            .snapshot(StreamingTranscriptSnapshot(
+                stable: Transcript(segments: [
+                    TranscriptSegment(text: "hello", startTime: 0, endTime: 0.4, speaker: SpeakerID(rawValue: "speaker_0"))
+                ]),
+                volatile: Transcript(segments: [
+                    TranscriptSegment(text: "delighted.", startTime: 0.5, endTime: 0.9)
+                ])
+            ))
+        ])
+
+        XCTAssertFalse(unattributed.volatileHasAttributedSpeaker)
+        XCTAssertEqual(unattributed.volatileDisplayText, "[?] delighted.")
+        XCTAssertEqual(unattributed.volatileLiveBubbleText, "delighted.")
+        XCTAssertEqual(unattributed.liveFooterDisplayText, "delighted.")
+
+        let attributed = LiveTranscriptDebugSnapshot(events: [
+            .snapshot(StreamingTranscriptSnapshot(
+                stable: Transcript(),
+                volatile: Transcript(segments: [
+                    TranscriptSegment(text: "delighted.", startTime: 0.5, endTime: 0.9, speaker: SpeakerID(rawValue: "speaker_1"))
+                ])
+            ))
+        ])
+
+        XCTAssertTrue(attributed.volatileHasAttributedSpeaker)
+        XCTAssertEqual(attributed.volatileLiveBubbleText, "[Speaker 1] delighted.")
+        XCTAssertEqual(attributed.liveFooterDisplayText, "[Speaker 1] delighted.")
+    }
 }

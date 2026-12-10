@@ -472,13 +472,7 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
                         )
                     }
 
-                    var resolvedOptions = options
-                    if resolvedOptions.implementation == .automatic {
-                        resolvedOptions.emulation = options.strategy.defaultContextualStreamingOptions
-                    }
-                    if resolvedOptions.commitment == .automatic {
-                        resolvedOptions.commitment = .localAgreement(iterations: 2)
-                    }
+                    let resolvedOptions = Self.resolvedStreamingOptions(for: options, model: info.modelID)
 
                     let includeAlignmentWords = info.capabilities.supportsWordTimestamps
                     let startupDiagnostics = [
@@ -522,6 +516,66 @@ public actor FluidAudioASREngine: CarbocationLocalSpeech.SpeechTranscriber {
 
             continuation.onTermination = { _ in
                 task.cancel()
+            }
+        }
+    }
+
+    internal nonisolated static func resolvedStreamingOptions(
+        for options: StreamingTranscriptionOptions,
+        model: FluidAudioASRModelID
+    ) -> StreamingTranscriptionOptions {
+        var resolved = options
+        if resolved.implementation == .automatic {
+            resolved.emulation = defaultStreamingEmulation(for: options.strategy, model: model)
+        }
+        if resolved.commitment == .automatic {
+            resolved.commitment = .localAgreement(iterations: 2)
+        }
+        return resolved
+    }
+
+    private nonisolated static func defaultStreamingEmulation(
+        for strategy: StreamingTranscriptionStrategy,
+        model: FluidAudioASRModelID
+    ) -> EmulatedStreamingOptions {
+        switch model {
+        case .cohereTranscribe2Nano, .cohereTranscribe2:
+            switch strategy {
+            case .lowestLatency:
+                return EmulatedStreamingOptions(
+                    window: .contextualRollingBuffer(maxDuration: 10.0, updateInterval: 0.6, finalSilenceDelay: 0.55)
+                )
+            case .automatic, .balanced:
+                return EmulatedStreamingOptions(
+                    window: .contextualRollingBuffer(maxDuration: 15.0, updateInterval: 1.0, finalSilenceDelay: 0.65)
+                )
+            case .accurate:
+                return EmulatedStreamingOptions(
+                    window: .contextualRollingBuffer(maxDuration: 20.0, updateInterval: 1.5, finalSilenceDelay: 0.85)
+                )
+            case .fileQuality:
+                return EmulatedStreamingOptions(
+                    window: .contextualRollingBuffer(maxDuration: 30.0, updateInterval: 2.5, finalSilenceDelay: 1.0)
+                )
+            }
+        case .parakeetTDTv3, .parakeetTDTv2, .parakeetEOU, .nemotronUnified, .nemotronTranscribeLite, .senseVoice:
+            switch strategy {
+            case .lowestLatency:
+                return EmulatedStreamingOptions(
+                    window: .contextualRollingBuffer(maxDuration: 8.0, updateInterval: 0.35, finalSilenceDelay: 0.45)
+                )
+            case .automatic, .balanced:
+                return EmulatedStreamingOptions(
+                    window: .contextualRollingBuffer(maxDuration: 15.0, updateInterval: 0.55, finalSilenceDelay: 0.55)
+                )
+            case .accurate:
+                return EmulatedStreamingOptions(
+                    window: .contextualRollingBuffer(maxDuration: 20.0, updateInterval: 1.0, finalSilenceDelay: 0.75)
+                )
+            case .fileQuality:
+                return EmulatedStreamingOptions(
+                    window: .contextualRollingBuffer(maxDuration: 30.0, updateInterval: 2.0, finalSilenceDelay: 1.0)
+                )
             }
         }
     }

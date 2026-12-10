@@ -407,20 +407,25 @@ import Foundation
             voiceActivityMode: .leadingSilence
         )
         var frontierLowEnergyDuration: TimeInterval = 0
+        var hasObservedNoVADActivity = false
+        var noVADSilenceDuration: TimeInterval = 0
+        var hasEmittedNoVADSilenceFlush = false
 
         do {
             for try await chunk in audio {
                 try Task.checkCancellation()
 
                 if chunk.recoveryEvent != nil {
-                    for emitted in window.finish() {
-                        let queued = chunkWithFrontierIdle(
-                            emitted,
-                            usesNoVAD: usesNoVAD,
-                            duration: frontierLowEnergyDuration
-                        )
-                        await queue.enqueue(queued)
-                        resetVoiceActivityStateIfNeeded(detector, after: queued)
+                    if !(usesNoVAD && hasEmittedNoVADSilenceFlush) {
+                        for emitted in window.finish() {
+                            let queued = chunkWithFrontierIdle(
+                                emitted,
+                                usesNoVAD: usesNoVAD,
+                                duration: frontierLowEnergyDuration
+                            )
+                            await queue.enqueue(queued)
+                            resetVoiceActivityStateIfNeeded(detector, after: queued)
+                        }
                     }
                     window = SpeechContextualRollingWindow(
                         maximumBufferDuration: maximumBufferDuration,
@@ -429,6 +434,9 @@ import Foundation
                         voiceActivityMode: .leadingSilence
                     )
                     frontierLowEnergyDuration = 0
+                    hasObservedNoVADActivity = false
+                    noVADSilenceDuration = 0
+                    hasEmittedNoVADSilenceFlush = false
                     reportAudioCaptureRecoveryIfNeeded(for: chunk, detector: detector, continuation: continuation)
                 }
                 let level = AudioLevelMeter.measure(samples: chunk.samples, time: chunk.startTime)
@@ -438,6 +446,23 @@ import Foundation
                 } else {
                     frontierLowEnergyDuration = 0
                 }
+                if usesNoVAD {
+                    if isNoVADPauseLevel(level) {
+                        if hasObservedNoVADActivity {
+                            noVADSilenceDuration += chunk.duration
+                        }
+                    } else {
+                        hasObservedNoVADActivity = true
+                        noVADSilenceDuration = 0
+                        hasEmittedNoVADSilenceFlush = false
+                    }
+                }
+                let suppressRedundantNoVADIdleUpdate = usesNoVAD && hasEmittedNoVADSilenceFlush
+                let shouldTriggerNoVADSilenceFlush = usesNoVAD
+                    && hasObservedNoVADActivity
+                    && !hasEmittedNoVADSilenceFlush
+                    && noVADSilenceDuration >= finalSilenceDelay
+
                 let activity = try optionalVoiceActivity(for: chunk, detector: detector, continuation: continuation)
                 let result = window.append(chunk, activity: activity)
                 if let audioGap = result.audioGap {
@@ -448,7 +473,12 @@ import Foundation
                     )))
                 }
                 emitContextualWindowDiagnostics(result, continuation: continuation)
+
+                var emittedAnyUpdateOnChunk = false
                 for emitted in result.chunks {
+                    if suppressRedundantNoVADIdleUpdate && !emitted.isFinal {
+                        continue
+                    }
                     let queued = chunkWithFrontierIdle(
                         emitted,
                         usesNoVAD: usesNoVAD,
@@ -456,8 +486,27 @@ import Foundation
                     )
                     await queue.enqueue(queued)
                     resetVoiceActivityStateIfNeeded(detector, after: queued)
+                    emittedAnyUpdateOnChunk = true
                 }
+
                 if let silenceFlushTime = result.silenceFlushTime {
+                    continuation.yield(.diagnostic(TranscriptionDiagnostic(
+                        source: "streaming.pipeline",
+                        message: "contextual_silence_flush=\(silenceFlushTime.formattedStreamingDebug)s",
+                        time: silenceFlushTime
+                    )))
+                    await queue.enqueueFlushPending(time: silenceFlushTime)
+                } else if shouldTriggerNoVADSilenceFlush {
+                    hasEmittedNoVADSilenceFlush = true
+                    if !emittedAnyUpdateOnChunk, let endpoint = window.emitEndpointUpdate() {
+                        let queued = chunkWithFrontierIdle(
+                            endpoint,
+                            usesNoVAD: usesNoVAD,
+                            duration: frontierLowEnergyDuration
+                        )
+                        await queue.enqueue(queued)
+                    }
+                    let silenceFlushTime = chunk.startTime + chunk.duration
                     continuation.yield(.diagnostic(TranscriptionDiagnostic(
                         source: "streaming.pipeline",
                         message: "contextual_silence_flush=\(silenceFlushTime.formattedStreamingDebug)s",
@@ -475,14 +524,16 @@ import Foundation
                 }
             }
 
-            for emitted in window.finish() {
-                let queued = chunkWithFrontierIdle(
-                    emitted,
-                    usesNoVAD: usesNoVAD,
-                    duration: frontierLowEnergyDuration
-                )
-                await queue.enqueue(queued)
-                resetVoiceActivityStateIfNeeded(detector, after: queued)
+            if !(usesNoVAD && hasEmittedNoVADSilenceFlush) {
+                for emitted in window.finish() {
+                    let queued = chunkWithFrontierIdle(
+                        emitted,
+                        usesNoVAD: usesNoVAD,
+                        duration: frontierLowEnergyDuration
+                    )
+                    await queue.enqueue(queued)
+                    resetVoiceActivityStateIfNeeded(detector, after: queued)
+                }
             }
             await queue.finish()
         } catch {
@@ -1057,7 +1108,12 @@ import Foundation
             after: committedSegments,
             options: options
         )
-        guard !finalText.isEmpty else { return }
+        guard !finalText.isEmpty else {
+            continuation.yield(.snapshot(StreamingTranscriptSnapshot(
+                stable: Transcript(segments: committedSegments, backend: backend)
+            )))
+            return
+        }
 
         let startTime = committedSegments.last?.endTime ?? 0
         commit(
@@ -1296,7 +1352,12 @@ import Foundation
 
         if wordAlignmentState.hasSeenWords {
             let pendingWords = wordAlignmentState.flushPending()
-            guard !pendingWords.isEmpty else { return }
+            guard !pendingWords.isEmpty else {
+                continuation.yield(.snapshot(StreamingTranscriptSnapshot(
+                    stable: Transcript(segments: committedSegments, backend: backend)
+                )))
+                return
+            }
             commitContextualWords(
                 pendingWords,
                 backend: backend,
@@ -1486,6 +1547,8 @@ import Foundation
     private static let noVADStaleReplayMinimumFrontierIdleDuration: TimeInterval = 1.0
     private static let noVADStaleReplayRMSFloor: Float = 0.002
     private static let noVADStaleReplayPeakFloor: Float = 0.008
+    private static let noVADPauseRMSFloor: Float = 0.006
+    private static let noVADPausePeakFloor: Float = 0.015
     private static let staleReplayMinimumCandidateTokenCount = 6
     private static let staleReplayMinimumMatchedTokenCount = 6
     private static let staleReplayMinimumOverlapRatio = 0.70
@@ -1493,6 +1556,10 @@ import Foundation
 
     private static func isLowEnergyFrontier(_ level: AudioLevel) -> Bool {
         level.rms <= noVADStaleReplayRMSFloor && level.peak <= noVADStaleReplayPeakFloor
+    }
+
+    private static func isNoVADPauseLevel(_ level: AudioLevel) -> Bool {
+        level.rms <= noVADPauseRMSFloor && level.peak <= noVADPausePeakFloor
     }
 
     private static func chunkWithFrontierIdle(

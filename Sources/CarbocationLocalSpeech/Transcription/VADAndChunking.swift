@@ -582,6 +582,15 @@ public struct EnergyVoiceActivityDetector: VoiceActivityDetecting {
         )
     }
 
+    /// Emits a single non-final update covering any un-emitted tail samples currently
+    /// buffered, used to decode the final spoken words before a pause flush.
+    public mutating func emitEndpointUpdate() -> SpeechAudioChunk? {
+        guard let startTime, let bufferEndTime else { return nil }
+        let lastEnd = lastEmissionEndTime ?? startTime
+        guard bufferEndTime > lastEnd + 0.001 else { return nil }
+        return emitChunk(isFinal: false)
+    }
+
     public mutating func finish() -> [SpeechAudioChunk] {
         if usesVoiceActivity && !hasObservedSpeech {
             reset()

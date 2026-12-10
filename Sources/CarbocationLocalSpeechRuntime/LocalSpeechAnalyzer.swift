@@ -521,6 +521,7 @@ private actor StreamingSpeechAnalysisState {
     private let diarizationRequest: StreamingDiarizationRequest?
     private var latestTranscriptSnapshot: StreamingTranscriptSnapshot?
     private var latestDiarizationSnapshot: StreamingDiarizationSnapshot?
+    private var lastEmittedSpeakerAttributedSnapshot: StreamingTranscriptSnapshot?
     private var finalTranscript: Transcript?
     private var lockedStableAttributions: [UUID: LockedStableAttribution] = [:]
     private var speakerVoiceEmbeddingCache = SpeakerVoiceEmbeddingCache()
@@ -539,6 +540,7 @@ private actor StreamingSpeechAnalysisState {
         case .snapshot(let snapshot):
             latestTranscriptSnapshot = snapshotByRestoringSpeakerAttribution(snapshot)
             if let attributed = speakerAttributedSnapshot() {
+                lastEmittedSpeakerAttributedSnapshot = attributed
                 outputs.append(.speakerAttributedSnapshot(attributed))
             }
         case .completed(let transcript):
@@ -546,6 +548,7 @@ private actor StreamingSpeechAnalysisState {
             finalTranscript = restoredTranscript
             latestTranscriptSnapshot = StreamingTranscriptSnapshot(stable: restoredTranscript)
             if let attributed = speakerAttributedSnapshot() {
+                lastEmittedSpeakerAttributedSnapshot = attributed
                 outputs.append(.speakerAttributedSnapshot(attributed))
             }
         case .started, .audioLevel, .voiceActivity, .diagnostic, .progress, .stats:
@@ -566,7 +569,9 @@ private actor StreamingSpeechAnalysisState {
         latestDiarizationSnapshot = retainedSnapshot
         var outputs: [StreamingSpeechAnalysisEvent] = [.diarization(retainedSnapshot)]
 
-        if let attributed = speakerAttributedSnapshot() {
+        if let attributed = speakerAttributedSnapshot(),
+           attributed != lastEmittedSpeakerAttributedSnapshot {
+            lastEmittedSpeakerAttributedSnapshot = attributed
             outputs.append(.speakerAttributedSnapshot(attributed))
         }
 
