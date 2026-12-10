@@ -1,0 +1,4 @@
+// Copy this file to Apps/LocalSigning.xcconfig (gitignored) to configure local Xcode signing.
+// DEVELOPMENT_TEAM = YOUR_TEAM_ID
+// CODE_SIGN_ENTITLEMENTS[sdk=macosx*] = CLSSmoke-macOS.entitlements
+// REGISTER_APP_GROUPS[sdk=macosx*] = YES

@@ -7,3 +7,5 @@ Vendor/whisper-artifacts/
 Package.resolved
 **/xcuserdata/
 *.xcuserstate
+Apps/LocalSigning.xcconfig
+Apps/CLSSmoke-macOS.entitlements

@@ -1,0 +1,5 @@
+// Default signing settings for public clones.
+// To enable local Apple team signing and App Group entitlements without dirtying git,
+// copy LocalSigning.xcconfig.example to LocalSigning.xcconfig (gitignored).
+DEVELOPMENT_TEAM =
+#include? "LocalSigning.xcconfig"
