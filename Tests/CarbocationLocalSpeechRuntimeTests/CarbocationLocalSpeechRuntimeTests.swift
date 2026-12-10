@@ -1406,6 +1406,62 @@ final class CarbocationLocalSpeechRuntimeTests: XCTestCase {
         XCTAssertTrue(diarizationChunks.allSatisfy { $0.sampleRate == 16_000 && $0.channelCount == 1 })
     }
 
+    func testStreamingAnalyzerPreservesSegmentOrderAndDoesNotDuplicateOverlappingLockedSegments() async throws {
+        let speakerA = SpeakerID(rawValue: "A")
+        let seg1 = TranscriptSegment(text: "In their defense,", startTime: 0.2, endTime: 1.0)
+        let seg2 = TranscriptSegment(text: "the recruitment", startTime: 0.1, endTime: 1.2)
+        let seg3 = TranscriptSegment(text: "ads for ICE", startTime: 0.1, endTime: 1.2)
+        let seg4 = TranscriptSegment(text: "read Are you a catastrophic failure?", startTime: 2.0, endTime: 2.5)
+
+        let firstTranscript = Transcript(segments: [seg1, seg2, seg3])
+        let fullTranscript = Transcript(segments: [seg1, seg2, seg3, seg4])
+        let diarization = DiarizationResult(
+            turns: [SpeakerTurn(speaker: speakerA, startTime: 0.0, endTime: 2.6)],
+            speakers: [Speaker(id: speakerA)],
+            duration: 2.6
+        )
+
+        let analyzer = LocalSpeechAnalyzer(
+            transcriber: DelayedChunkedStreamingTranscriber(
+                eventsByChunk: [
+                    [.snapshot(StreamingTranscriptSnapshot(stable: firstTranscript))],
+                    [.snapshot(StreamingTranscriptSnapshot(stable: fullTranscript)), .completed(fullTranscript)]
+                ],
+                nanosecondsBeforeEvents: 10_000_000
+            ),
+            streamingDiarizer: RecordingStreamingDiarizer(
+                recorder: AudioChunkRecorder(),
+                snapshots: [
+                    StreamingDiarizationSnapshot(stable: diarization),
+                    StreamingDiarizationSnapshot(stable: diarization)
+                ]
+            )
+        )
+
+        let stream = analyzer.stream(
+            audio: testAudioChunks(startTimes: [0, 2.0]),
+            options: StreamingSpeechAnalysisOptions(diarization: StreamingDiarizationRequest(
+                attributionLookbackWindow: 0.5,
+                attributionJitterBufferDelay: 0
+            ))
+        )
+
+        var lastAttributedSnapshot: StreamingTranscriptSnapshot?
+        for try await event in stream {
+            if case .speakerAttributedSnapshot(let snapshot) = event {
+                lastAttributedSnapshot = snapshot
+            }
+        }
+
+        let segments = try XCTUnwrap(lastAttributedSnapshot?.stable.segments)
+        XCTAssertEqual(
+            segments.map(\.text),
+            ["In their defense,", "the recruitment", "ads for ICE", "read Are you a catastrophic failure?"]
+        )
+        XCTAssertEqual(segments.map(\.id), [seg1.id, seg2.id, seg3.id, seg4.id])
+        XCTAssertTrue(segments.allSatisfy { $0.speaker == speakerA })
+    }
+
     func testEngineRegistersDiarizerForAnalyzerConstruction() async {
         let engine = LocalSpeechEngine()
         let speaker = SpeakerID(rawValue: "A")

@@ -794,26 +794,26 @@ private actor StreamingSpeechAnalysisState {
         horizon: TimeInterval,
         windowStart: TimeInterval
     ) -> Transcript {
-        let unlockedSegments = transcript.segments.filter { lockedStableAttributions[$0.id] == nil }
-        let liveSegments = unlockedSegments.filter {
-            segmentOverlaps($0, start: windowStart, end: horizon)
+        var output: [TranscriptSegment] = []
+        output.reserveCapacity(transcript.segments.count)
+
+        for segment in transcript.segments {
+            if let locked = lockedStableAttributions[segment.id] {
+                output.append(contentsOf: locked.attributedSegments)
+            } else if segmentOverlaps(segment, start: windowStart, end: horizon),
+                      segment.endTime <= horizon {
+                output.append(contentsOf: attributedSegmentsForLocking(
+                    sourceSegment: segment,
+                    diarization: diarization,
+                    request: request
+                ))
+            } else {
+                output.append(segment)
+            }
         }
-        let liveSegmentIDs = Set(liveSegments.map(\.id))
-        let passthroughSegments = unlockedSegments.filter { segment in
-            !liveSegmentIDs.contains(segment.id)
-        }
-        let attributedLive = attributedTranscript(
-            from: transcript,
-            segments: liveSegments,
-            diarization: diarization,
-            request: request,
-            horizon: horizon
-        )
-        let lockedSegments = lockedStableAttributions.values
-            .flatMap(\.attributedSegments)
 
         return Transcript(
-            segments: (lockedSegments + attributedLive.segments + passthroughSegments).sorted(by: transcriptSegmentOrder),
+            segments: output,
             language: transcript.language,
             duration: transcript.duration,
             backend: transcript.backend
@@ -955,37 +955,19 @@ private actor StreamingSpeechAnalysisState {
         diarization: DiarizationResult,
         request: StreamingDiarizationRequest
     ) {
-        let candidates = transcript.segments
-            .filter {
-                $0.endTime <= lockBefore
-                    && lockedStableAttributions[$0.id] == nil
-                    && !hasSpeakerAttribution($0)
-            }
-            .sorted(by: transcriptSegmentOrder)
+        let candidates = transcript.segments.filter {
+            $0.endTime <= lockBefore
+                && lockedStableAttributions[$0.id] == nil
+                && !hasSpeakerAttribution($0)
+        }
         guard !candidates.isEmpty else { return }
 
-        let relevantDiarization = windowedDiarization(diarization, for: candidates)
-        let partialTranscript = Transcript(
-            segments: candidates,
-            language: transcript.language,
-            duration: transcript.duration,
-            backend: transcript.backend
-        )
-        let attributed = SpeakerAttributionMerger.merge(
-            transcript: partialTranscript,
-            diarization: relevantDiarization,
-            policy: request.attributionPolicy,
-            timingOptions: request.attributionTimingOptions
-        ).transcript
-        let attributedSegmentsWithSourceIDs = segmentsByRestoringSingleSegmentIdentities(
-            attributed.segments,
-            sources: candidates
-        )
-
         for candidate in candidates {
-            let attributedSegments = attributedSegmentsWithSourceIDs.filter {
-                segmentOverlaps($0, source: candidate)
-            }
+            let attributedSegments = attributedSegmentsForLocking(
+                sourceSegment: candidate,
+                diarization: diarization,
+                request: request
+            )
             guard attributedSegments.contains(where: hasSpeakerAttribution) else {
                 continue
             }
@@ -1014,10 +996,12 @@ private actor StreamingSpeechAnalysisState {
             policy: request.attributionPolicy,
             timingOptions: request.attributionTimingOptions
         ).transcript
-        return segmentsByRestoringSingleSegmentIdentities(
-            attributed.segments,
-            sources: [sourceSegment]
-        )
+        if attributed.segments.count == 1 {
+            var restored = attributed.segments[0]
+            restored.id = sourceSegment.id
+            return [restored]
+        }
+        return attributed.segments
     }
 
     private func attributionHorizon(

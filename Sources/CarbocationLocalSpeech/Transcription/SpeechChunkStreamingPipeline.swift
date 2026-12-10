@@ -891,6 +891,7 @@ import Foundation
 
         let update = wordAlignmentState.accept(words: words, isFinal: emitted.isFinal)
         if !update.committedWords.isEmpty {
+            textAgreementState.reset()
             commitContextualWords(
                 update.committedWords,
                 backend: backend,
@@ -1043,22 +1044,36 @@ import Foundation
         allowsUnconfirmedFinalCommit: Bool,
         continuation: AsyncThrowingStream<TranscriptEvent, Error>.Continuation
     ) -> Bool {
-        let finalHypothesis = removeCommittedPrefixForWindow(
-            in: segments.map(\.text).joined(separator: " "),
-            after: committedSegments,
-            options: options
-        )
+        let joinedText = segments.map(\.text).joined(separator: " ")
+        let finalHypothesis: String
+        switch options.emulation.window {
+        case .contextualRollingBuffer:
+            // `contextualCandidateSegments` already stripped committed context prefix once.
+            finalHypothesis = joinedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .rollingBuffer, .vadUtterances:
+            finalHypothesis = removeCommittedPrefixForWindow(
+                in: joinedText,
+                after: committedSegments,
+                options: options
+            )
+        }
         let mergedFinalText = allowsUnconfirmedFinalCommit
             ? agreementState.flush(currentHypothesis: finalHypothesis)
             : agreementState.flushConfirmed(
                 currentHypothesis: finalHypothesis,
                 clearWhenEmpty: false
             )
-        let finalText = removeCommittedPrefixForWindow(
-            in: mergedFinalText,
-            after: committedSegments,
-            options: options
-        )
+        let finalText: String
+        if case .contextualRollingBuffer = options.emulation.window,
+           !allowsUnconfirmedFinalCommit {
+            finalText = mergedFinalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            finalText = removeCommittedPrefixForWindow(
+                in: mergedFinalText,
+                after: committedSegments,
+                options: options
+            )
+        }
 
         guard !finalText.isEmpty,
               let firstSegment = segments.first,
@@ -1069,11 +1084,15 @@ import Foundation
             return false
         }
 
+        let minimumStartTime = committedSegments.last.map { max($0.startTime, $0.endTime) } ?? 0
+        let startTime = max(firstSegment.startTime, minimumStartTime)
+        let endTime = max(startTime, lastSegment.endTime)
+
         commit(
             [TranscriptSegment(
                 text: finalText,
-                startTime: firstSegment.startTime,
-                endTime: max(firstSegment.startTime, lastSegment.endTime)
+                startTime: startTime,
+                endTime: endTime
             )],
             backend: backend,
             committedSegments: &committedSegments,
@@ -1106,8 +1125,9 @@ import Foundation
         guard case .localAgreement = resolvedCommitmentPolicy(options) else {
             return
         }
+        let pending = agreementState.flushPendingWithTimeRange()
         let finalText = removeCommittedPrefixForWindow(
-            in: agreementState.flushPending(),
+            in: pending.text,
             after: committedSegments,
             options: options
         )
@@ -1118,12 +1138,14 @@ import Foundation
             return
         }
 
-        let startTime = committedSegments.last?.endTime ?? 0
+        let minimumStartTime = committedSegments.last.map { max($0.startTime, $0.endTime) } ?? 0
+        let startTime = max(pending.timeRange?.startTime ?? minimumStartTime, minimumStartTime)
+        let endTime = max(startTime, pending.timeRange?.endTime ?? startTime)
         commit(
             [TranscriptSegment(
                 text: finalText,
                 startTime: startTime,
-                endTime: startTime
+                endTime: endTime
             )],
             backend: backend,
             committedSegments: &committedSegments,
@@ -1139,28 +1161,57 @@ import Foundation
         agreementState: inout LocalAgreementState,
         continuation: AsyncThrowingStream<TranscriptEvent, Error>.Continuation
     ) {
-        let hypothesis = removeCommittedPrefixForWindow(
-            in: segments.map(\.text).joined(separator: " "),
-            after: committedSegments,
-            options: options
-        )
-        let agreement = agreementState.accept(hypothesis: hypothesis)
-
-        if !agreement.confirmedPrefix.isEmpty,
-           let firstSegment = segments.first,
-           let lastSegment = segments.last {
-            let confirmedPrefix = removeCommittedPrefixForWindow(
-                in: agreement.confirmedPrefix,
+        let joinedText = segments.map(\.text).joined(separator: " ")
+        let hypothesis: String
+        switch options.emulation.window {
+        case .contextualRollingBuffer:
+            // `contextualCandidateSegments` already stripped committed context prefix once.
+            // Re-stripping here would drop legitimate repeated phrases at the boundary.
+            hypothesis = joinedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .rollingBuffer, .vadUtterances:
+            hypothesis = removeCommittedPrefixForWindow(
+                in: joinedText,
                 after: committedSegments,
                 options: options
             )
+        }
+        let agreement = agreementState.accept(hypothesis: hypothesis)
+
+        var volatileStartTimeOverride: TimeInterval?
+        if !agreement.confirmedPrefix.isEmpty,
+           let firstSegment = segments.first,
+           let lastSegment = segments.last {
+            let confirmedPrefix: String
+            switch options.emulation.window {
+            case .contextualRollingBuffer:
+                confirmedPrefix = agreement.confirmedPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            case .rollingBuffer, .vadUtterances:
+                confirmedPrefix = removeCommittedPrefixForWindow(
+                    in: agreement.confirmedPrefix,
+                    after: committedSegments,
+                    options: options
+                )
+            }
             if !confirmedPrefix.isEmpty {
+                // Keep committed segment start/end times monotonic and proportional to the
+                // confirmed prefix so downstream attribution never reorders clauses and the
+                // audio-trim frontier does not advance past unconfirmed volatile speech.
+                let minimumStartTime = committedSegments.last.map { max($0.startTime, $0.endTime) } ?? 0
+                let startTime = max(firstSegment.startTime, minimumStartTime)
+                let windowEndTime = max(startTime, lastSegment.endTime)
+                let endTime = estimateConfirmedEndTime(
+                    confirmedPrefix: confirmedPrefix,
+                    unconfirmedText: agreement.unconfirmedText,
+                    startTime: startTime,
+                    windowEndTime: windowEndTime
+                )
                 let segment = TranscriptSegment(
                     text: confirmedPrefix,
-                    startTime: firstSegment.startTime,
-                    endTime: max(firstSegment.startTime, lastSegment.endTime)
+                    startTime: startTime,
+                    endTime: endTime
                 )
                 committedSegments.append(segment)
+                volatileStartTimeOverride = endTime
             }
         }
 
@@ -1168,22 +1219,52 @@ import Foundation
               let firstSegment = segments.first,
               let lastSegment = segments.last
         else {
+            agreementState.clearPendingTimeRange()
             continuation.yield(.snapshot(StreamingTranscriptSnapshot(
                 stable: Transcript(segments: committedSegments, backend: backend)
             )))
             return
         }
 
+        let minimumVolatileStartTime = committedSegments.last.map { max($0.startTime, $0.endTime) } ?? 0
+        let volatileStartTime = max(volatileStartTimeOverride ?? firstSegment.startTime, minimumVolatileStartTime)
+        let volatileEndTime = max(volatileStartTime, lastSegment.endTime)
+        agreementState.setPendingTimeRange(startTime: volatileStartTime, endTime: volatileEndTime)
+
         publishPartial(
             [TranscriptSegment(
                 text: agreement.unconfirmedText,
-                startTime: firstSegment.startTime,
-                endTime: max(firstSegment.startTime, lastSegment.endTime)
+                startTime: volatileStartTime,
+                endTime: volatileEndTime
             )],
             backend: backend,
             committedSegments: committedSegments,
             continuation: continuation
         )
+    }
+
+    private static func estimateConfirmedEndTime(
+        confirmedPrefix: String,
+        unconfirmedText: String,
+        startTime: TimeInterval,
+        windowEndTime: TimeInterval
+    ) -> TimeInterval {
+        let clampedWindowEnd = max(startTime, windowEndTime)
+        let trimmedUnconfirmed = unconfirmedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedUnconfirmed.isEmpty else {
+            return clampedWindowEnd
+        }
+
+        let confirmedTokenCount = tokens(in: confirmedPrefix).count
+        let unconfirmedTokenCount = tokens(in: trimmedUnconfirmed).count
+        let totalTokenCount = confirmedTokenCount + unconfirmedTokenCount
+        guard confirmedTokenCount > 0, totalTokenCount > 0 else {
+            return clampedWindowEnd
+        }
+
+        let remainingDuration = max(0, clampedWindowEnd - startTime)
+        let ratio = min(1.0, max(0.0, Double(confirmedTokenCount) / Double(totalTokenCount)))
+        return min(clampedWindowEnd, startTime + remainingDuration * ratio)
     }
 
     private static func publishPartial(
@@ -2313,6 +2394,7 @@ import Foundation
         private let requiredIterations: Int
         private let fallbackPolicy: LocalAgreementFallbackPolicy
         private var hypotheses: [String] = []
+        private var pendingTimeRange: (startTime: TimeInterval, endTime: TimeInterval)?
 
         init(policy: TranscriptCommitmentPolicy, fallbackPolicy: LocalAgreementFallbackPolicy) {
             if case .localAgreement(let iterations) = policy {
@@ -2323,10 +2405,19 @@ import Foundation
             self.fallbackPolicy = fallbackPolicy
         }
 
+        mutating func setPendingTimeRange(startTime: TimeInterval, endTime: TimeInterval) {
+            pendingTimeRange = (startTime: startTime, endTime: max(startTime, endTime))
+        }
+
+        mutating func clearPendingTimeRange() {
+            pendingTimeRange = nil
+        }
+
         mutating func accept(hypothesis: String) -> (confirmedPrefix: String, unconfirmedText: String) {
             let trimmedHypothesis = hypothesis.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedHypothesis.isEmpty else {
                 hypotheses.removeAll(keepingCapacity: true)
+                pendingTimeRange = nil
                 return ("", "")
             }
 
@@ -2372,6 +2463,7 @@ import Foundation
         mutating func flush(currentHypothesis: String) -> String {
             let pendingHypothesis = hypotheses.last ?? ""
             hypotheses.removeAll(keepingCapacity: true)
+            pendingTimeRange = nil
             return SpeechChunkStreamingPipeline.mergeOverlappingText(
                 pendingHypothesis,
                 currentHypothesis
@@ -2389,6 +2481,7 @@ import Foundation
             guard trimmedHypotheses.count >= 2 else {
                 if clearWhenEmpty {
                     hypotheses.removeAll(keepingCapacity: true)
+                    pendingTimeRange = nil
                 }
                 return ""
             }
@@ -2403,22 +2496,30 @@ import Foundation
             if split.prefix.isEmpty {
                 if clearWhenEmpty {
                     hypotheses.removeAll(keepingCapacity: true)
+                    pendingTimeRange = nil
                 }
                 return ""
             }
 
             hypotheses.removeAll(keepingCapacity: true)
+            pendingTimeRange = nil
             return split.prefix
         }
 
-        mutating func flushPending() -> String {
+        mutating func flushPendingWithTimeRange() -> (
+            text: String,
+            timeRange: (startTime: TimeInterval, endTime: TimeInterval)?
+        ) {
             let pendingHypothesis = hypotheses.last ?? ""
+            let timeRange = pendingTimeRange
             hypotheses.removeAll(keepingCapacity: true)
-            return pendingHypothesis
+            pendingTimeRange = nil
+            return (pendingHypothesis, timeRange)
         }
 
         mutating func reset() {
             hypotheses.removeAll(keepingCapacity: true)
+            pendingTimeRange = nil
         }
     }
 
@@ -2581,6 +2682,12 @@ import Foundation
         return (trimmedText, removableTokenCount)
     }
 
+    private struct ContextPrefixMatch {
+        var matchedTokenCount: Int
+        var skippedCommittedTokenCount: Int
+        var committedTrailingTokenCount: Int
+    }
+
     private static func removableContextPrefixTokenCount(
         candidateTokens: [String],
         committedTokens: [String]
@@ -2590,33 +2697,59 @@ import Foundation
             return 0
         }
 
+        let exactOverlapCount = suffixPrefixOverlapTokenCount(
+            previousTokens: committedTokens,
+            currentTokens: candidateTokens
+        )
         let maximumCandidateTokenCount = min(candidateTokens.count, 80)
-        var bestMatchCount = 0
+        var bestMatchCount = exactOverlapCount
 
         for startIndex in committedTokens.indices {
             guard tokensAreEquivalent(committedTokens[startIndex], firstCandidateToken) else {
                 continue
             }
 
-            let matchCount = contiguousMatchTokenCount(
+            let match = contextPrefixMatch(
                 candidateTokens: candidateTokens,
                 candidateStartIndex: 0,
                 committedTokens: committedTokens,
                 committedStartIndex: startIndex,
                 maximumCandidateTokenCount: maximumCandidateTokenCount
             )
-            bestMatchCount = max(bestMatchCount, matchCount)
+            guard isTailAnchoredContextPrefixMatch(match) else {
+                continue
+            }
+            bestMatchCount = max(bestMatchCount, match.matchedTokenCount)
         }
 
-        if bestMatchCount >= 2 {
-            return bestMatchCount
+        return bestMatchCount
+    }
+
+    private static func isTailAnchoredContextPrefixMatch(_ match: ContextPrefixMatch) -> Bool {
+        // Only strip prefixes whose match reaches the committed tail (at most 2 revised/dropped
+        // trailing words). Interior matches earlier in the 160-token history are legitimate
+        // repeated phrases (e.g. a punchline repeating a 2-word phrase from earlier in a joke).
+        guard match.committedTrailingTokenCount <= 2 else {
+            return false
         }
 
-        let overlapCount = suffixPrefixOverlapTokenCount(
-            previousTokens: committedTokens,
-            currentTokens: candidateTokens
-        )
-        return overlapCount
+        if match.committedTrailingTokenCount == 0 {
+            if match.skippedCommittedTokenCount == 0 {
+                return match.matchedTokenCount >= 1
+            }
+            return match.matchedTokenCount >= 3
+                && match.skippedCommittedTokenCount <= match.matchedTokenCount * 2
+        }
+
+        let minimumMatched = 2 + match.committedTrailingTokenCount
+        guard match.matchedTokenCount >= minimumMatched else {
+            return false
+        }
+        if match.skippedCommittedTokenCount == 0 {
+            return true
+        }
+        return match.matchedTokenCount >= 5
+            && match.skippedCommittedTokenCount <= match.matchedTokenCount
     }
 
     private static func removableContextReplayTokenCount(
@@ -2637,22 +2770,21 @@ import Foundation
                     continue
                 }
 
-                let matchCount = contiguousMatchTokenCount(
+                let match = contextPrefixMatch(
                     candidateTokens: candidateTokens,
                     candidateStartIndex: candidateStartIndex,
                     committedTokens: committedTokens,
                     committedStartIndex: committedStartIndex,
                     maximumCandidateTokenCount: maximumCandidateTokenCount
                 )
-                let committedTrailingTokenCount = committedTokens.count - (committedStartIndex + matchCount)
-                guard matchCount >= 6,
-                      committedTrailingTokenCount <= 2 else {
+                guard match.matchedTokenCount >= 6,
+                      match.committedTrailingTokenCount <= 2 else {
                     continue
                 }
 
                 bestRemovalTokenCount = max(
                     bestRemovalTokenCount,
-                    candidateStartIndex + matchCount
+                    candidateStartIndex + match.matchedTokenCount
                 )
             }
         }
@@ -2660,23 +2792,27 @@ import Foundation
         return bestRemovalTokenCount
     }
 
-    private static func contiguousMatchTokenCount(
+    private static func contextPrefixMatch(
         candidateTokens: [String],
         candidateStartIndex: Int,
         committedTokens: [String],
         committedStartIndex: Int,
         maximumCandidateTokenCount: Int
-    ) -> Int {
+    ) -> ContextPrefixMatch {
         var committedIndex = committedStartIndex
         var candidateIndex = candidateStartIndex
         var skippedCommittedTokenCount = 0
+        var skippedBeforeLastMatch = 0
         var matchedTokenCount = 0
+        var lastMatchedCommittedIndex: Int?
 
         while candidateIndex < maximumCandidateTokenCount,
               candidateIndex < candidateTokens.count,
               committedIndex < committedTokens.count {
             if tokensAreEquivalent(committedTokens[committedIndex], candidateTokens[candidateIndex]) {
                 matchedTokenCount += 1
+                lastMatchedCommittedIndex = committedIndex
+                skippedBeforeLastMatch = skippedCommittedTokenCount
                 candidateIndex += 1
                 committedIndex += 1
                 continue
@@ -2689,7 +2825,18 @@ import Foundation
             committedIndex += 1
         }
 
-        return matchedTokenCount
+        let committedTrailingTokenCount: Int
+        if let lastMatchedCommittedIndex {
+            committedTrailingTokenCount = committedTokens.count - (lastMatchedCommittedIndex + 1)
+        } else {
+            committedTrailingTokenCount = committedTokens.count
+        }
+
+        return ContextPrefixMatch(
+            matchedTokenCount: matchedTokenCount,
+            skippedCommittedTokenCount: skippedBeforeLastMatch,
+            committedTrailingTokenCount: committedTrailingTokenCount
+        )
     }
 
     private static func estimateStartTime(

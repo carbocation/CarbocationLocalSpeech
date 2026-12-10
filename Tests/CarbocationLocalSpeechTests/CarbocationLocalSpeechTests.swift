@@ -4834,6 +4834,240 @@ final class CarbocationLocalSpeechTests: XCTestCase {
         })
     }
 
+    func testSpeechChunkStreamingPipelineContextualTextFallbackPreservesRepeatedPunchlinePhrase() async throws {
+        let audio = AsyncThrowingStream<AudioChunk, Error> { continuation in
+            Task {
+                for index in 0..<5 {
+                    continuation.yield(AudioChunk(
+                        samples: Array(repeating: index == 4 ? 0 : 0.05, count: 8_000),
+                        sampleRate: 16_000,
+                        channelCount: 1,
+                        startTime: TimeInterval(index) * 0.5,
+                        duration: 0.5
+                    ))
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+                continuation.finish()
+            }
+        }
+        let backend = SpeechBackendDescriptor(kind: .mock, displayName: "Mock")
+        let options = StreamingTranscriptionOptions(
+            transcription: TranscriptionOptions(voiceActivityDetection: .enabled),
+            commitment: .localAgreement(iterations: 2),
+            strategy: .balanced,
+            implementation: .emulated,
+            emulation: EmulatedStreamingOptions(
+                window: .contextualRollingBuffer(maxDuration: 10.0, updateInterval: 0.5, finalSilenceDelay: 0.5)
+            )
+        )
+        let detector = SequenceVoiceActivityDetector(states: [.speech, .speech, .speech, .speech, .silence])
+        let callCounter = SpeechChunkStreamingPipelineCallCounter()
+
+        var events: [TranscriptEvent] = []
+        let stream = SpeechChunkStreamingPipeline.stream(
+            audio: audio,
+            backend: backend,
+            options: options,
+            transcribeTimed: { chunk, _ in
+                let callIndex = await callCounter.next()
+                let text: String
+                switch callIndex {
+                case 1:
+                    text = "According to a new report, training would lead to a catastrophic failure."
+                case 2:
+                    text = "According to a new report, training would lead to a catastrophic failure. In their defense, the recruitment ads for ICE read, Are you a"
+                case 3:
+                    text = "According to a new report, training would lead to a catastrophic failure. In their defense, the recruitment ads for ICE read, Are you a catastrophic failure?"
+                default:
+                    text = "In their defense, the recruitment ads for ICE read, Are you a catastrophic failure?"
+                }
+                return Transcript(segments: [
+                    TranscriptSegment(text: text, startTime: 0, endTime: chunk.audio.duration)
+                ])
+            },
+            voiceActivityDetector: detector
+        )
+
+        for try await event in stream {
+            events.append(event)
+        }
+
+        let completedTranscript = events.compactMap { event -> Transcript? in
+            if case .completed(let transcript) = event {
+                return transcript
+            }
+            return nil
+        }.last
+        let unwrappedTranscript = try XCTUnwrap(completedTranscript)
+        XCTAssertEqual(
+            unwrappedTranscript.text,
+            "According to a new report, training would lead to a catastrophic failure. In their defense, the recruitment ads for ICE read, Are you a catastrophic failure?"
+        )
+        let flushedTail = try XCTUnwrap(unwrappedTranscript.segments.last)
+        XCTAssertTrue(flushedTail.text.contains("catastrophic failure?"))
+        XCTAssertGreaterThan(flushedTail.endTime, flushedTail.startTime)
+    }
+
+    func testSpeechChunkStreamingPipelineContextualTextFallbackKeepsMonotonicProportionalTimestamps() async throws {
+        let audio = AsyncThrowingStream<AudioChunk, Error> { continuation in
+            Task {
+                for index in 0..<5 {
+                    continuation.yield(AudioChunk(
+                        samples: Array(repeating: 0.05, count: 16_000),
+                        sampleRate: 16_000,
+                        channelCount: 1,
+                        startTime: TimeInterval(index) * 1.0,
+                        duration: 1.0
+                    ))
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+                continuation.finish()
+            }
+        }
+        let backend = SpeechBackendDescriptor(kind: .mock, displayName: "Mock")
+        let options = StreamingTranscriptionOptions(
+            transcription: TranscriptionOptions(voiceActivityDetection: .disabled),
+            commitment: .localAgreement(iterations: 2),
+            strategy: .balanced,
+            implementation: .emulated,
+            emulation: EmulatedStreamingOptions(
+                window: .contextualRollingBuffer(maxDuration: 15.0, updateInterval: 1.0, finalSilenceDelay: 2.0)
+            )
+        )
+        let callCounter = SpeechChunkStreamingPipelineCallCounter()
+
+        var snapshots: [StreamingTranscriptSnapshot] = []
+        var completedTranscript: Transcript?
+        let stream = SpeechChunkStreamingPipeline.stream(
+            audio: audio,
+            backend: backend,
+            options: options,
+            transcribeTimed: { chunk, _ in
+                let callIndex = await callCounter.next()
+                let text: String
+                switch callIndex {
+                case 1:
+                    text = "In their defense,"
+                case 2:
+                    text = "In their defense, the recruitment"
+                case 3:
+                    text = "In their defense, the recruitment ads for ICE"
+                case 4:
+                    text = "In their defense, the recruitment ads for ICE read Are you a"
+                default:
+                    text = "In their defense, the recruitment ads for ICE read Are you a catastrophic failure?"
+                }
+                return Transcript(segments: [
+                    TranscriptSegment(text: text, startTime: 0, endTime: chunk.audio.duration)
+                ])
+            }
+        )
+
+        for try await event in stream {
+            switch event {
+            case .snapshot(let snapshot):
+                snapshots.append(snapshot)
+            case .completed(let transcript):
+                completedTranscript = transcript
+            default:
+                break
+            }
+        }
+
+        let transcript = try XCTUnwrap(completedTranscript)
+        XCTAssertEqual(
+            transcript.text,
+            "In their defense, the recruitment ads for ICE read Are you a catastrophic failure?"
+        )
+        XCTAssertGreaterThanOrEqual(transcript.segments.count, 3)
+
+        for index in transcript.segments.indices {
+            let segment = transcript.segments[index]
+            XCTAssertGreaterThanOrEqual(segment.endTime, segment.startTime)
+            if index > 0 {
+                let previous = transcript.segments[index - 1]
+                XCTAssertGreaterThanOrEqual(
+                    segment.startTime,
+                    previous.endTime,
+                    "Expected monotonic non-overlapping committed segments: \(previous) vs \(segment)"
+                )
+            }
+        }
+
+        // Whenever a snapshot has both committed text and an unconfirmed volatile tail,
+        // the committed frontier must stay strictly before the volatile window end so
+        // unconfirmed audio is not trimmed prematurely.
+        let partialWithBoth = snapshots.filter {
+            !$0.stable.segments.isEmpty && !($0.volatile?.segments.isEmpty ?? true)
+        }
+        XCTAssertFalse(partialWithBoth.isEmpty)
+        for snapshot in partialWithBoth {
+            let lastStable = try XCTUnwrap(snapshot.stable.segments.last)
+            let volatileSegment = try XCTUnwrap(snapshot.volatile?.segments.last)
+            XCTAssertLessThan(lastStable.endTime, volatileSegment.endTime)
+            XCTAssertGreaterThanOrEqual(volatileSegment.startTime, lastStable.endTime)
+        }
+    }
+
+    func testSpeechChunkStreamingPipelineContextualTextFallbackPreservesBoundaryImmediateRepeat() async throws {
+        let audio = AsyncThrowingStream<AudioChunk, Error> { continuation in
+            Task {
+                for index in 0..<4 {
+                    continuation.yield(AudioChunk(
+                        samples: Array(repeating: 0.05, count: 8_000),
+                        sampleRate: 16_000,
+                        channelCount: 1,
+                        startTime: TimeInterval(index) * 0.5,
+                        duration: 0.5
+                    ))
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+                continuation.finish()
+            }
+        }
+        let backend = SpeechBackendDescriptor(kind: .mock, displayName: "Mock")
+        let options = StreamingTranscriptionOptions(
+            transcription: TranscriptionOptions(voiceActivityDetection: .disabled),
+            commitment: .localAgreement(iterations: 2),
+            strategy: .balanced,
+            implementation: .emulated,
+            emulation: EmulatedStreamingOptions(
+                window: .contextualRollingBuffer(maxDuration: 10.0, updateInterval: 0.5, finalSilenceDelay: 1.0)
+            )
+        )
+        let callCounter = SpeechChunkStreamingPipelineCallCounter()
+
+        var completedText = ""
+        let stream = SpeechChunkStreamingPipeline.stream(
+            audio: audio,
+            backend: backend,
+            options: options,
+            transcribeTimed: { chunk, _ in
+                let callIndex = await callCounter.next()
+                let text: String
+                switch callIndex {
+                case 1:
+                    text = "Hold on, wait"
+                case 2:
+                    text = "Hold on, wait, wait for me"
+                default:
+                    text = "Hold on, wait, wait for me right here"
+                }
+                return Transcript(segments: [
+                    TranscriptSegment(text: text, startTime: 0, endTime: chunk.audio.duration)
+                ])
+            }
+        )
+
+        for try await event in stream {
+            if case .completed(let transcript) = event {
+                completedText = transcript.text
+            }
+        }
+
+        XCTAssertEqual(completedText, "Hold on, wait, wait for me right here")
+    }
+
     func testSpeechChunkStreamingPipelineDoesNotFlushContextualWindowForBriefSmoothedSilence() async throws {
         let audio = AsyncThrowingStream<AudioChunk, Error> { continuation in
             Task {
