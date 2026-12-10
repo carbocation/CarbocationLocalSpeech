@@ -369,7 +369,7 @@ private struct CLSSmokeRootView: View {
                     }
 
                     ToolbarItem(placement: .automatic) {
-                        if let providerName = selectedProviderDisplayName {
+                        if let providerName = toolbarProviderDisplayName {
                             HStack(spacing: 6) {
                                 Circle()
                                     .fill(isListening ? Color.green : (isStarting || isFileTranscribing ? Color.accentColor : Color.secondary.opacity(0.45)))
@@ -422,13 +422,6 @@ private struct CLSSmokeRootView: View {
                 Text("Models")
                     .font(.headline)
                 Spacer(minLength: 4)
-                if let activeProviderName = selectedProviderDisplayName {
-                    Text(activeProviderName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -457,17 +450,32 @@ private struct CLSSmokeRootView: View {
     }
 
     private var selectedProviderDisplayName: String? {
-        if let loadedInfo {
-            return loadedInfo.backend.displayName
-        }
         guard let selection = selectedSelection else { return nil }
         if let option = systemOptions.first(where: { $0.selection == selection }) {
             return option.displayName
         }
-        if case .installed(let id) = selection {
+        switch selection {
+        case .installed(let id):
             return librarySnapshot.model(id: id.uuidString)?.displayName
+        case .fluidAudio(let id):
+            return FluidAudioASRModelCatalog.descriptor(for: id).displayName
+        case .system(.appleSpeech):
+            return "Apple Speech"
         }
-        return nil
+    }
+
+    private var toolbarProviderDisplayName: String? {
+        if isListening, let loadedInfo {
+            return loadedInfo.displayName
+        }
+        return selectedProviderDisplayName
+    }
+
+    private var hasPendingModelChangeWhileListening: Bool {
+        guard isListening, let loadedInfo, let selectedSelection else {
+            return false
+        }
+        return loadedInfo.selection != selectedSelection
     }
 
     private var workspaceDetail: some View {
@@ -785,10 +793,17 @@ private struct CLSSmokeRootView: View {
 
                     Button {
                         if let selectedPipelineSelection {
-                            startListening(with: selectedPipelineSelection)
+                            startListening(
+                                with: selectedPipelineSelection,
+                                preserveTranscript: hasPendingModelChangeWhileListening
+                            )
                         }
                     } label: {
-                        Label("Restart", systemImage: "arrow.clockwise")
+                        if hasPendingModelChangeWhileListening, let targetName = selectedProviderDisplayName {
+                            Label("Switch to \(targetName)", systemImage: "arrow.triangle.2.circlepath")
+                        } else {
+                            Label("Restart", systemImage: "arrow.clockwise")
+                        }
                     }
                     .disabled(selectedSelection == nil || isConfirmDisabled)
                 } else if isStarting {
@@ -922,6 +937,12 @@ private struct CLSSmokeRootView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Live Options")
                 .font(.headline)
+
+            if isListening || isStarting {
+                Label("Stop listening to change session options.", systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("Use live diarization", isOn: $useLiveDiarization)
@@ -1129,6 +1150,21 @@ private struct CLSSmokeRootView: View {
     private var fileTranscriptCanvas: some View {
         if let fileTranscript {
             fileTranscriptResult(fileTranscript, analysisResult: fileAnalysisResult)
+        } else if isFileTranscribing {
+            VStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.regular)
+                Text("Transcribing \(selectedFileURL?.lastPathComponent ?? "file")...")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.primary)
+                Text(fileStatusMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(CLSSmokePlatformColor.textBackground)
         } else {
             VStack(spacing: 10) {
                 Image(systemName: "doc.text.magnifyingglass")
@@ -1317,6 +1353,7 @@ private struct CLSSmokeRootView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
+            guard !isFileTranscribing && !isStarting else { return }
             chooseAudioFile()
         }
         .onDrop(
@@ -1350,7 +1387,8 @@ private struct CLSSmokeRootView: View {
 
                 if !transcript.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button {
-                        copyToPasteboard(transcript.text)
+                        let formatted = LiveTranscriptTurn.formattedTranscript(from: turns)
+                        copyToPasteboard(formatted.isEmpty ? transcript.text : formatted)
                         recentlyCopiedFileTranscript = true
                         Task { @MainActor in
                             try? await Task.sleep(nanoseconds: 1_400_000_000)
@@ -1429,7 +1467,7 @@ private struct CLSSmokeRootView: View {
             parts.append(LiveTranscriptTurn.formatTimestamp(duration))
         }
         if let processingDuration = fileProcessingDuration {
-            parts.append("in \(Self.formatDuration(processingDuration))s")
+            parts.append("in \(Self.formatDuration(processingDuration))")
             if let audioDuration = transcript.duration, audioDuration > 0 {
                 parts.append(String(format: "%.2f×", processingDuration / audioDuration))
             }
@@ -1964,10 +2002,13 @@ private struct CLSSmokeRootView: View {
         let vadSensitivity = selectedVADSensitivity
         let diarizationOptions = selectedFileDiarizationOptions
 
+        let wasLiveActive = isListening || isStarting
         let stoppedFileTask = cancelFileTranscription(updateStatus: false)
         let stoppedLiveTask = stopListening(updateStatus: false, unloadProvider: false)
-        statusTone = .secondary
-        statusMessage = "Live listening stopped for file transcription."
+        if wasLiveActive {
+            statusTone = .secondary
+            statusMessage = "Live listening stopped for file transcription."
+        }
 
         let sessionID = UUID()
         activeFileTranscriptionID = sessionID
@@ -1975,7 +2016,6 @@ private struct CLSSmokeRootView: View {
         fileAnalysisResult = nil
         fileProcessingDuration = nil
         clearFileTranscriptionExport()
-        resetTranscriptDiagnostics()
         isFileTranscribing = true
         fileStatusTone = .listening
         fileStatusMessage = "Preparing \(selectedFileURL.lastPathComponent)..."
@@ -2147,23 +2187,7 @@ private struct CLSSmokeRootView: View {
             fileAnalysisResult = result
             fileProcessingDuration = processingDuration
 
-            for diagnostic in result.diagnostics {
-                appendEvent(.diagnostic(diagnostic))
-            }
-
             let audioDuration = Self.analysisAudioDuration(result: result, transcript: transcript)
-            appendEvent(.progress(TranscriptionProgress(
-                processedDuration: audioDuration,
-                totalDuration: audioDuration > 0 ? audioDuration : nil,
-                fractionComplete: 1
-            )))
-            appendEvent(.stats(TranscriptionStats(
-                audioDuration: audioDuration,
-                processingDuration: processingDuration,
-                realTimeFactor: audioDuration > 0 ? processingDuration / audioDuration : nil,
-                segmentCount: transcript.segments.count
-            )))
-            appendEvent(.completed(transcript))
             let wordTimestampCount = transcript.segments.reduce(0) { $0 + $1.words.count }
             recordWER(
                 approach: .fileTranscription,
@@ -2636,7 +2660,7 @@ private struct CLSSmokeRootView: View {
     }
 
     private func copyTranscript(_ snapshot: LiveTranscriptDebugSnapshot) {
-        copyToPasteboard(snapshot.transcriptText)
+        copyToPasteboard(snapshot.formattedTranscriptText)
     }
 
     private func copyToPasteboard(_ text: String) {
