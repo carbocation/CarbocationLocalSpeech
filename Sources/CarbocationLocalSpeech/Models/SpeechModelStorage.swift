@@ -125,6 +125,14 @@ public enum SpeechModelStorage {
             .appendingPathComponent("SpeechModels", isDirectory: true)
     }
 
+    public static func sessionsDirectory(
+        appSupportFolderName: String,
+        fileManager: FileManager = .default
+    ) -> URL {
+        appSupportDirectory(appSupportFolderName: appSupportFolderName, fileManager: fileManager)
+            .appendingPathComponent("Sessions", isDirectory: true)
+    }
+
     private static func defaultSharedGroupRoot(identifier: String, fileManager: FileManager) -> URL? {
         fileManager.containerURL(forSecurityApplicationGroupIdentifier: identifier)
     }

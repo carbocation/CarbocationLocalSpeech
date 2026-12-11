@@ -56,6 +56,24 @@ private final class CLSSmokeLiveDiagnosticsState {
     var lastSegmentCount = 0
     var hasLoggedEventCap = false
     var hasReceivedSpeakerAttributedSnapshot = false
+    var latestRawTranscript: Transcript?
+    var latestAttributedTranscript: Transcript?
+    var latestDiarization: DiarizationResult?
+    var latestDiarizationStatus: SpeechAnalysisDiarizationStatus = .notRequested
+    var completedAnalysisResult: SpeechAnalysisResult?
+    var archivedSegments: [TranscriptSegment] = []
+    var archivedDurationOffset: TimeInterval = 0
+    var persistedSessionID: UUID?
+    var persistedSessionCreatedAt: Date?
+    var persistedSourceKind: SpeechSessionSourceKind = .liveMicrophone
+    var persistedTranscriptionModelName: String?
+    var persistedTranscriptionSelection: String?
+    var persistedDiarizationModelName: String?
+    var persistedDiarizationSelection: String?
+    var persistedAudioFilename: String?
+    var persistedAudioIndex = 0
+    var hasPersistedSession = false
+    var autosaveDirty = false
 
     func reset() {
         eventDescriptions.removeAll(keepingCapacity: true)
@@ -67,6 +85,97 @@ private final class CLSSmokeLiveDiagnosticsState {
         lastSegmentCount = 0
         hasLoggedEventCap = false
         hasReceivedSpeakerAttributedSnapshot = false
+        latestRawTranscript = nil
+        latestAttributedTranscript = nil
+        latestDiarization = nil
+        latestDiarizationStatus = .notRequested
+        completedAnalysisResult = nil
+        archivedSegments.removeAll(keepingCapacity: true)
+        archivedDurationOffset = 0
+        persistedSessionID = nil
+        persistedSessionCreatedAt = nil
+        persistedSourceKind = .liveMicrophone
+        persistedTranscriptionModelName = nil
+        persistedTranscriptionSelection = nil
+        persistedDiarizationModelName = nil
+        persistedDiarizationSelection = nil
+        persistedAudioFilename = nil
+        persistedAudioIndex = 0
+        hasPersistedSession = false
+        autosaveDirty = false
+    }
+
+    func archiveCurrentTranscriptForInputSwitch() {
+        let currentSegments = combinedDisplaySegments()
+        if !currentSegments.isEmpty {
+            archivedSegments = currentSegments
+            let maxEnd = currentSegments.map(\.endTime).max() ?? 0
+            archivedDurationOffset = max(archivedDurationOffset, maxEnd)
+        }
+        latestRawTranscript = nil
+        latestAttributedTranscript = nil
+        completedAnalysisResult = nil
+    }
+
+    func combinedDisplaySegments() -> [TranscriptSegment] {
+        let active = (latestAttributedTranscript ?? latestRawTranscript)?.segments ?? []
+        guard !archivedSegments.isEmpty else { return active }
+        guard !active.isEmpty else { return archivedSegments }
+        let offset = archivedDurationOffset
+        let shifted = active.map { segment in
+            TranscriptSegment(
+                id: segment.id,
+                text: segment.text,
+                startTime: segment.startTime + offset,
+                endTime: segment.endTime + offset,
+                words: segment.words.map { word in
+                    TranscriptWord(
+                        id: word.id,
+                        text: word.text,
+                        startTime: word.startTime + offset,
+                        endTime: word.endTime + offset,
+                        confidence: word.confidence,
+                        speaker: word.speaker
+                    )
+                },
+                speaker: segment.speaker,
+                confidence: segment.confidence
+            )
+        }
+        return archivedSegments + shifted
+    }
+
+    func makeAnalysisResultForPersistence() -> SpeechAnalysisResult? {
+        if let completed = completedAnalysisResult, archivedSegments.isEmpty {
+            return completed
+        }
+
+        let segments = combinedDisplaySegments()
+        let hasText = segments.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard hasText || persistedAudioFilename != nil else {
+            return nil
+        }
+
+        let template = latestAttributedTranscript ?? latestRawTranscript ?? completedAnalysisResult?.transcript
+        let duration = max(
+            segments.map(\.endTime).max() ?? 0,
+            transcriptSnapshot.processedDuration ?? 0,
+            latestDiarization?.duration ?? 0
+        )
+        let mergedTranscript = Transcript(
+            segments: segments,
+            language: template?.language,
+            duration: duration > 0 ? duration : nil,
+            backend: template?.backend
+        )
+        let hasSpeakers = segments.contains { $0.speaker != nil || $0.words.contains { $0.speaker != nil } }
+        let attributed = (hasSpeakers || latestAttributedTranscript != nil) ? mergedTranscript : nil
+        return SpeechAnalysisResult(
+            transcript: mergedTranscript,
+            diarization: latestDiarization,
+            speakerAttributedTranscript: attributed,
+            diarizationStatus: latestDiarizationStatus
+        )
     }
 }
 
@@ -326,6 +435,10 @@ private struct CLSSmokeRootView: View {
     @State private var editingFileSpeaker: SpeakerID?
     @State private var showFileSpeakerDirectory = false
     @State private var liveDiagnostics = CLSSmokeLiveDiagnosticsState()
+    @State private var savedSessionCount = 0
+    @State private var historyRefreshToken = 0
+    @State private var liveAutosaveTask: Task<Void, Never>?
+    @State private var activePersistedFileSessionID: UUID?
 
     private let maximumRetainedEvents = 1_000
     private let retainedEventTrimBatchSize = 100
@@ -335,6 +448,7 @@ private struct CLSSmokeRootView: View {
     private let currentTranscriptWERUpdateInterval: TimeInterval = 1.0
     private let diagnosticLogThrottleInterval: TimeInterval = 1.0
     private let transcriptMetricThrottleInterval: TimeInterval = 1.0
+    private let liveAutosaveDebounceNanoseconds: UInt64 = 4_000_000_000
     private static let diarizationSpeakerCountBounds = 1...16
     private static let supportedAudioFileExtensions: Set<String> = [
         "aac", "aif", "aiff", "caf", "flac", "m4a", "m4b", "m4p",
@@ -352,6 +466,9 @@ private struct CLSSmokeRootView: View {
     private let diarizationModelManager = FluidAudioDiarizationModelManager(
         modelsDirectory: SpeechModelStorage.diarizationModelsDirectory(appSupportFolderName: "CLSSmoke")
     )
+    private let sessionStore = SpeechSessionStore(
+        root: SpeechModelStorage.sessionsDirectory(appSupportFolderName: "CLSSmoke")
+    )
 
     var body: some View {
         rootContent
@@ -359,16 +476,36 @@ private struct CLSSmokeRootView: View {
                 refreshWERState()
                 librarySnapshot = await library.refresh()
                 systemOptions = await LocalSpeechEngine.providerModelOptions(locale: .current)
+                await initializeSessionHistory()
             }
             .onDisappear {
+                persistLiveSessionImmediately(status: .completed)
                 cancelSidebarFluidAudioInstall(refreshAfter: false)
                 cancelFileTranscription(updateStatus: false)
                 stopListening()
                 cancelDeferredTranscriptDisplayRefresh()
                 releaseSelectedFileSecurityScope()
             }
+#if os(macOS)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                persistLiveSessionImmediately(status: .completed)
+            }
+#endif
             .onChange(of: werReferenceText) {
                 refreshWERState()
+            }
+            .onChange(of: liveSpeakerIdentityMap) { _, _ in
+                if liveDiagnostics.persistedSessionID != nil {
+                    persistLiveSessionImmediately(status: isListening ? .recording : .completed)
+                }
+            }
+            .onChange(of: fileSpeakerIdentityMap) { _, newValue in
+                guard let fileSessionID = activePersistedFileSessionID else { return }
+                Task {
+                    if (try? await sessionStore.updateSpeakerIdentityMap(id: fileSessionID, speakerIdentityMap: newValue)) != nil {
+                        historyRefreshToken += 1
+                    }
+                }
             }
             .fileImporter(
                 isPresented: $showAudioFileImporter,
@@ -439,6 +576,12 @@ private struct CLSSmokeRootView: View {
                     Label(CLSSmokeWorkspaceTab.file.displayName, systemImage: CLSSmokeWorkspaceTab.file.systemImageName)
                 }
                 .tag(CLSSmokeWorkspaceTab.file)
+
+            historyWorkspace
+                .tabItem {
+                    Label(CLSSmokeWorkspaceTab.history.displayName, systemImage: CLSSmokeWorkspaceTab.history.systemImageName)
+                }
+                .tag(CLSSmokeWorkspaceTab.history)
 
             werWorkspace
                 .tabItem {
@@ -557,6 +700,8 @@ private struct CLSSmokeRootView: View {
                 liveWorkspace
             case .file:
                 fileWorkspace
+            case .history:
+                historyWorkspace
             case .benchmark:
                 werWorkspace
             }
@@ -564,7 +709,24 @@ private struct CLSSmokeRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var historyWorkspace: some View {
+        SpeechSessionHistoryView(
+            store: sessionStore,
+            activeSessionID: isListening ? liveDiagnostics.persistedSessionID : nil,
+            refreshToken: historyRefreshToken,
+            onExportSession: { session in
+                prepareSessionExport(session)
+            },
+            onSessionsChanged: { updated in
+                savedSessionCount = updated.count
+            }
+        )
+    }
+
     private func tabLabel(for tab: CLSSmokeWorkspaceTab) -> String {
+        if tab == .history, savedSessionCount > 0 {
+            return "\(tab.displayName) (\(savedSessionCount))"
+        }
         if tab == .benchmark, !modelBenchmarkRuns.isEmpty {
             return "\(tab.displayName) (\(modelBenchmarkRuns.count))"
         }
@@ -1671,12 +1833,21 @@ private struct CLSSmokeRootView: View {
         audioInputMonitorStore.reset()
         if preserveTranscript {
             cancelDeferredTranscriptDisplayRefresh()
+            liveDiagnostics.archiveCurrentTranscriptForInputSwitch()
             liveDiagnostics.hasReceivedSpeakerAttributedSnapshot = false
             liveDiagnostics.transcriptSnapshot.beginNewSessionPreservingTranscript()
             visibleTranscriptSnapshot = liveDiagnostics.transcriptSnapshot
             resetDiagnosticThrottleState()
+            if liveDiagnostics.persistedSessionID == nil {
+                liveDiagnostics.persistedSessionID = sessionID
+                liveDiagnostics.persistedSessionCreatedAt = Date()
+            }
+            liveDiagnostics.persistedSourceKind = liveInput == .systemAudio ? .liveSystemAudio : .liveMicrophone
         } else {
             resetTranscriptDiagnostics()
+            liveDiagnostics.persistedSessionID = sessionID
+            liveDiagnostics.persistedSessionCreatedAt = Date()
+            liveDiagnostics.persistedSourceKind = liveInput == .systemAudio ? .liveSystemAudio : .liveMicrophone
         }
         isStarting = true
         isListening = false
@@ -1703,6 +1874,9 @@ private struct CLSSmokeRootView: View {
 
     @discardableResult
     private func stopListening(updateStatus: Bool = true, unloadProvider: Bool = false) -> Task<Void, Never>? {
+        persistLiveSessionImmediately(status: .completed)
+        liveAutosaveTask?.cancel()
+        liveAutosaveTask = nil
         activeSessionID = nil
         let capture = captureSession
         captureSession = nil
@@ -1825,6 +1999,10 @@ private struct CLSSmokeRootView: View {
 
             guard activeSessionID == id else { return }
             loadedInfo = loaded
+            liveDiagnostics.persistedTranscriptionModelName = loaded.displayName
+            liveDiagnostics.persistedTranscriptionSelection = loaded.selection.storageValue
+            liveDiagnostics.persistedDiarizationModelName = plan.streamingDiarization?.displayName
+            liveDiagnostics.persistedDiarizationSelection = plan.selection.diarization.streaming?.storageValue
             appendEvent(.diagnostic(TranscriptionDiagnostic(
                 source: "smoke.vad",
                 message: "mode=\(vadMode.diagnosticValue) sensitivity=\(vadSensitivity.diagnosticValue) provider=\(loaded.backend.displayName) availability=\(vadAvailability.diagnosticValue)"
@@ -1888,9 +2066,11 @@ private struct CLSSmokeRootView: View {
                 frameDuration: 0.1
             ))
             if recordLiveAudio {
-                let context = try makeLiveRecordingContext(for: liveInput)
+                let targetSessionID = liveDiagnostics.persistedSessionID ?? id
+                let context = try makeLiveRecordingContext(for: liveInput, sessionID: targetSessionID)
                 recordingContext = context
                 activeRecordingURL = context.fileURL
+                liveDiagnostics.persistedAudioFilename = context.fileURL.lastPathComponent
                 logLiveRecordingStarted(context)
             }
             let transcriptionAudio = recordingContext.map {
@@ -1936,16 +2116,19 @@ private struct CLSSmokeRootView: View {
             }
 
             await finishLiveRecording(recordingContext, sessionID: id)
+            await persistLiveSessionNow(status: .completed)
             guard activeSessionID == id else { return }
             finishSession(id: id, message: "Listening completed.", tone: .secondary)
         } catch is CancellationError {
             await finishLiveRecording(recordingContext, sessionID: id)
+            await persistLiveSessionNow(status: .completed)
             finishSession(id: id, message: "Stopped.", tone: .secondary)
         } catch {
             if let recordingContext {
                 logLiveRecordingFailure(error, context: recordingContext)
             }
             await finishLiveRecording(recordingContext, sessionID: id)
+            await persistLiveSessionNow(status: .failed)
             guard activeSessionID == id else { return }
             loadedStreamingDiarizerSelection = nil
             await LocalSpeechEngine.shared.unload()
@@ -1971,35 +2154,42 @@ private struct CLSSmokeRootView: View {
         }
     }
 
-    private func makeLiveRecordingContext(for input: CLSSmokeLiveInput) throws -> CLSSmokeLiveRecordingContext {
-        let fileURL = Self.liveRecordingURL(for: input)
+    private func makeLiveRecordingContext(
+        for input: CLSSmokeLiveInput,
+        sessionID: UUID
+    ) throws -> CLSSmokeLiveRecordingContext {
+        liveDiagnostics.persistedAudioIndex += 1
+        let filename = liveDiagnostics.persistedAudioIndex <= 1
+            ? "audio.m4a"
+            : "audio-\(liveDiagnostics.persistedAudioIndex).m4a"
+        let fileURL = sessionStore.audioFileURL(for: sessionID, filename: filename)
         return CLSSmokeLiveRecordingContext(
             fileURL: fileURL,
             recorder: AudioChunkFileRecorder(configuration: AudioRecordingConfiguration(
                 fileURL: fileURL,
-                format: .cafFloat32,
-                overwriteExistingFile: false,
+                format: .m4aAAC(bitRate: 64_000),
+                overwriteExistingFile: true,
                 createParentDirectories: true
             ))
         )
     }
 
     private func openLiveRecordingsFolder() {
-        let directory = Self.liveRecordingsDirectory()
+        let directory = sessionStore.rootDirectory
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 #if os(macOS)
             guard NSWorkspace.shared.open(directory) else {
-                statusMessage = "Could not open recordings folder."
+                statusMessage = "Could not open sessions folder."
                 statusTone = .error
                 return
             }
 #else
-            statusMessage = "Recordings are saved in the app container."
+            statusMessage = "Sessions and recordings are saved in the app container."
             statusTone = .secondary
 #endif
         } catch {
-            statusMessage = "Could not open recordings folder: \(error.localizedDescription)"
+            statusMessage = "Could not open sessions folder: \(error.localizedDescription)"
             statusTone = .error
         }
     }
@@ -2061,20 +2251,6 @@ private struct CLSSmokeRootView: View {
             }
             CLSSmokeConsoleDiagnostics.log("recording \(message) path=\(context.fileURL.path)")
         }
-    }
-
-    private static func liveRecordingURL(for input: CLSSmokeLiveInput, date: Date = Date()) -> URL {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let timestamp = formatter.string(from: date)
-        let filename = "cls-live-\(timestamp)-\(input.recordingFilenameComponent).caf"
-        return liveRecordingsDirectory().appendingPathComponent(filename)
-    }
-
-    private static func liveRecordingsDirectory() -> URL {
-        return SpeechModelStorage.appSupportDirectory(appSupportFolderName: "CLSSmoke")
-            .appendingPathComponent("Recordings", isDirectory: true)
     }
 
     private func chooseAudioFile() {
@@ -2148,6 +2324,7 @@ private struct CLSSmokeRootView: View {
         fileTranscript = nil
         fileAnalysisResult = nil
         fileProcessingDuration = nil
+        activePersistedFileSessionID = nil
         fileSpeakerIdentityMap = SpeakerIdentityMap()
         editingFileSpeaker = nil
         clearFileTranscriptionExport()
@@ -2210,6 +2387,7 @@ private struct CLSSmokeRootView: View {
         fileTranscript = nil
         fileAnalysisResult = nil
         fileProcessingDuration = nil
+        activePersistedFileSessionID = nil
         fileSpeakerIdentityMap = SpeakerIdentityMap()
         editingFileSpeaker = nil
         clearFileTranscriptionExport()
@@ -2436,6 +2614,15 @@ private struct CLSSmokeRootView: View {
                 processingDuration: processingDuration,
                 wordTimestampCount: wordTimestampCount
             )
+            await persistCompletedFileSession(
+                fileURL: fileURL,
+                analysisResult: result,
+                audioDuration: audioDuration,
+                transcriptionDisplayName: loaded.displayName,
+                transcriptionSelection: loaded.selection.storageValue,
+                diarizationDisplayName: plan.fileDiarization?.displayName,
+                diarizationSelection: plan.selection.diarization.file?.storageValue
+            )
 
             finishFileTranscription(
                 id: id,
@@ -2609,6 +2796,160 @@ private struct CLSSmokeRootView: View {
         } catch {
             fileStatusTone = .error
             fileStatusMessage = error.localizedDescription
+        }
+    }
+
+    private func prepareSessionExport(_ session: SpeechSession) {
+        do {
+            let sourceName = session.metadata.sourceDescription ?? session.metadata.title
+            fileTranscriptionExportDocument = try CLSSmokeTranscriptionExportBuilder.makeDocument(
+                sourceFileName: sourceName,
+                transcript: session.rawDisplayTranscript,
+                analysisResult: session.payload.analysisResult,
+                processingDuration: nil,
+                speakerIdentityMap: session.payload.speakerIdentityMap
+            )
+            fileTranscriptionExportDefaultFilename = CLSSmokeTranscriptionExportBuilder.defaultArchiveFileName(
+                sourceFileName: sourceName
+            )
+            showFileTranscriptionExporter = true
+        } catch {
+            statusTone = .error
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    private func initializeSessionHistory() async {
+        _ = try? await sessionStore.markInterruptedRecordings()
+        if let sessions = try? await sessionStore.listSessions() {
+            savedSessionCount = sessions.count
+            historyRefreshToken += 1
+        }
+    }
+
+    private func scheduleLiveSessionAutosave() {
+        liveDiagnostics.autosaveDirty = true
+        guard liveAutosaveTask == nil else { return }
+        liveAutosaveTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: liveAutosaveDebounceNanoseconds)
+            liveAutosaveTask = nil
+            guard liveDiagnostics.autosaveDirty else { return }
+            await persistLiveSessionNow(status: isListening ? .recording : .completed)
+        }
+    }
+
+    private func persistLiveSessionImmediately(status: SpeechSessionStatus) {
+        guard let session = buildLiveSessionForPersistence(status: status) else {
+            return
+        }
+        liveDiagnostics.autosaveDirty = false
+        liveDiagnostics.hasPersistedSession = true
+        let store = sessionStore
+        Task {
+            if (try? await store.saveSession(session)) != nil {
+                let list = try? await store.listSessions()
+                await MainActor.run {
+                    if let list {
+                        savedSessionCount = list.count
+                    }
+                    historyRefreshToken += 1
+                }
+            }
+        }
+    }
+
+    private func persistLiveSessionNow(status: SpeechSessionStatus) async {
+        guard let session = buildLiveSessionForPersistence(status: status) else {
+            return
+        }
+        liveDiagnostics.autosaveDirty = false
+        liveDiagnostics.hasPersistedSession = true
+        if (try? await sessionStore.saveSession(session)) != nil {
+            if let list = try? await sessionStore.listSessions() {
+                savedSessionCount = list.count
+            }
+            historyRefreshToken += 1
+        }
+    }
+
+    private func buildLiveSessionForPersistence(status: SpeechSessionStatus) -> SpeechSession? {
+        guard let sessionID = liveDiagnostics.persistedSessionID,
+              let analysisResult = liveDiagnostics.makeAnalysisResultForPersistence() else {
+            return nil
+        }
+
+        let createdAt = liveDiagnostics.persistedSessionCreatedAt ?? Date()
+        let sourceKind = liveDiagnostics.persistedSourceKind
+        let metadata = SpeechSessionMetadata(
+            id: sessionID,
+            title: SpeechSessionMetadata.defaultTitle(
+                sourceKind: sourceKind,
+                sourceDescription: sourceKind.displayName,
+                createdAt: createdAt
+            ),
+            isTitleCustomized: false,
+            sourceKind: sourceKind,
+            sourceDescription: sourceKind.displayName,
+            createdAt: createdAt,
+            updatedAt: Date(),
+            duration: liveDiagnostics.transcriptSnapshot.processedDuration ?? 0,
+            status: status,
+            transcriptionModelName: liveDiagnostics.persistedTranscriptionModelName,
+            transcriptionSelectionStorageValue: liveDiagnostics.persistedTranscriptionSelection,
+            diarizationModelName: liveDiagnostics.persistedDiarizationModelName,
+            diarizationSelectionStorageValue: liveDiagnostics.persistedDiarizationSelection,
+            audioFilename: liveDiagnostics.persistedAudioFilename
+        )
+        let payload = SpeechSessionPayload(
+            analysisResult: analysisResult,
+            speakerIdentityMap: liveSpeakerIdentityMap
+        )
+        return SpeechSession(metadata: metadata, payload: payload)
+    }
+
+    private func persistCompletedFileSession(
+        fileURL: URL,
+        analysisResult: SpeechAnalysisResult,
+        audioDuration: TimeInterval,
+        transcriptionDisplayName: String,
+        transcriptionSelection: String,
+        diarizationDisplayName: String?,
+        diarizationSelection: String?
+    ) async {
+        let now = Date()
+        let sessionID = UUID()
+        let metadata = SpeechSessionMetadata(
+            id: sessionID,
+            title: SpeechSessionMetadata.defaultTitle(
+                sourceKind: .file,
+                sourceDescription: fileURL.lastPathComponent,
+                createdAt: now
+            ),
+            isTitleCustomized: false,
+            sourceKind: .file,
+            sourceDescription: fileURL.lastPathComponent,
+            createdAt: now,
+            updatedAt: now,
+            duration: audioDuration,
+            status: .completed,
+            transcriptionModelName: transcriptionDisplayName,
+            transcriptionSelectionStorageValue: transcriptionSelection,
+            diarizationModelName: diarizationDisplayName,
+            diarizationSelectionStorageValue: diarizationSelection
+        )
+        let session = SpeechSession(
+            metadata: metadata,
+            payload: SpeechSessionPayload(
+                analysisResult: analysisResult,
+                speakerIdentityMap: fileSpeakerIdentityMap
+            )
+        )
+        if (try? await sessionStore.saveSession(session)) != nil {
+            activePersistedFileSessionID = sessionID
+            if let list = try? await sessionStore.listSessions() {
+                savedSessionCount = list.count
+            }
+            historyRefreshToken += 1
         }
     }
 
@@ -2865,6 +3206,16 @@ private struct CLSSmokeRootView: View {
     private func appendAnalysisEvent(_ event: StreamingSpeechAnalysisEvent) {
         switch event {
         case .transcription(let transcriptEvent):
+            switch transcriptEvent {
+            case .snapshot(let snapshot):
+                liveDiagnostics.latestRawTranscript = snapshot.transcript
+                scheduleLiveSessionAutosave()
+            case .completed(let transcript):
+                liveDiagnostics.latestRawTranscript = transcript
+                scheduleLiveSessionAutosave()
+            default:
+                break
+            }
             if liveDiagnostics.hasReceivedSpeakerAttributedSnapshot {
                 switch transcriptEvent {
                 case .snapshot, .completed:
@@ -2881,6 +3232,8 @@ private struct CLSSmokeRootView: View {
                 appendEvent(transcriptEvent)
             }
         case .diarization(let snapshot):
+            liveDiagnostics.latestDiarization = snapshot.diarization
+            liveDiagnostics.latestDiarizationStatus = .completed
             let description = Self.diarizationSnapshotDescription(snapshot)
             if description != lastDiarizationDiagnosticMessage {
                 lastDiarizationDiagnosticMessage = description
@@ -2891,8 +3244,23 @@ private struct CLSSmokeRootView: View {
             }
         case .speakerAttributedSnapshot(let snapshot):
             liveDiagnostics.hasReceivedSpeakerAttributedSnapshot = true
+            liveDiagnostics.latestAttributedTranscript = snapshot.transcript
+            liveDiagnostics.latestDiarizationStatus = .completed
+            scheduleLiveSessionAutosave()
             appendEvent(.snapshot(snapshot))
         case .completed(let result):
+            liveDiagnostics.completedAnalysisResult = result
+            if let raw = result.transcript {
+                liveDiagnostics.latestRawTranscript = raw
+            }
+            if let attributed = result.speakerAttributedTranscript {
+                liveDiagnostics.latestAttributedTranscript = attributed
+            }
+            if let diarization = result.diarization {
+                liveDiagnostics.latestDiarization = diarization
+            }
+            liveDiagnostics.latestDiarizationStatus = result.diarizationStatus
+            persistLiveSessionImmediately(status: .completed)
             appendEvent(.diagnostic(TranscriptionDiagnostic(
                 source: "smoke.analysis",
                 message: Self.analysisCompletionDescription(result)
@@ -3549,11 +3917,12 @@ private struct CLSSmokeWrappingFlowLayout: Layout {
 private enum CLSSmokeWorkspaceTab: String, CaseIterable, Identifiable {
     case live
     case file
+    case history
     case benchmark
     case models
 
     static var desktopTabs: [CLSSmokeWorkspaceTab] {
-        [.live, .file, .benchmark]
+        [.live, .file, .history, .benchmark]
     }
 
     var id: String { rawValue }
@@ -3564,6 +3933,8 @@ private enum CLSSmokeWorkspaceTab: String, CaseIterable, Identifiable {
             return "Live"
         case .file:
             return "File"
+        case .history:
+            return "History"
         case .benchmark:
             return "WER"
         case .models:
@@ -3577,6 +3948,8 @@ private enum CLSSmokeWorkspaceTab: String, CaseIterable, Identifiable {
             return "waveform.and.mic"
         case .file:
             return "doc.text.magnifyingglass"
+        case .history:
+            return "clock.arrow.circlepath"
         case .benchmark:
             return "chart.bar.doc.horizontal"
         case .models:

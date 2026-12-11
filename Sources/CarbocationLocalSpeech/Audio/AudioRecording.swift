@@ -5,6 +5,18 @@ import Foundation
 public enum AudioRecordingFileFormat: Hashable, Sendable {
     case cafFloat32
     case wavPCM16
+    case m4aAAC(bitRate: Int = 64_000)
+
+    public var preferredFileExtension: String {
+        switch self {
+        case .cafFloat32:
+            return "caf"
+        case .wavPCM16:
+            return "wav"
+        case .m4aAAC:
+            return "m4a"
+        }
+    }
 }
 
 public enum AudioRecordingFormatChangePolicy: String, Codable, Hashable, Sendable {
@@ -269,7 +281,7 @@ public actor AudioChunkFileRecorder {
     ) throws -> AVAudioFormat {
         let commonFormat: AVAudioCommonFormat
         switch recordingFormat {
-        case .cafFloat32:
+        case .cafFloat32, .m4aAAC:
             commonFormat = .pcmFormatFloat32
         case .wavPCM16:
             commonFormat = .pcmFormatInt16
@@ -315,6 +327,26 @@ public actor AudioChunkFileRecorder {
                 AVLinearPCMIsBigEndianKey: false,
                 AVLinearPCMIsNonInterleaved: false
             ]
+        case .m4aAAC(let requestedBitRate):
+            let clampedChannels = max(1, channelCount)
+            let maxBitRateForSampleRate: Int
+            if sampleRate <= 16_000 {
+                maxBitRateForSampleRate = 32_000 * clampedChannels
+            } else if sampleRate <= 24_000 {
+                maxBitRateForSampleRate = 48_000 * clampedChannels
+            } else {
+                maxBitRateForSampleRate = 64_000 * clampedChannels
+            }
+            let effectiveBitRate = min(
+                max(16_000 * clampedChannels, requestedBitRate),
+                maxBitRateForSampleRate
+            )
+            return [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: clampedChannels,
+                AVEncoderBitRateKey: effectiveBitRate
+            ]
         }
     }
 
@@ -341,7 +373,7 @@ public actor AudioChunkFileRecorder {
 
         let channelCount = chunk.channelCount
         switch recordingFormat {
-        case .cafFloat32:
+        case .cafFloat32, .m4aAAC:
             guard let channels = buffer.floatChannelData else {
                 throw AudioRecordingError.invalidFrameCount(
                     sampleCount: chunk.samples.count,
