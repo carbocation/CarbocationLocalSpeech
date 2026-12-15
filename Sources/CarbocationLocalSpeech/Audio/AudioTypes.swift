@@ -90,6 +90,7 @@ public struct AudioCaptureConfiguration: Hashable, Sendable {
     public var configuresApplicationAudioSession: Bool
     public var allowsBluetoothInput: Bool
     public var allowsSimultaneousPlayback: Bool
+    public var enablesVoiceProcessing: Bool
     public var resilience: AudioCaptureResilienceConfiguration
 
     public init(
@@ -99,6 +100,7 @@ public struct AudioCaptureConfiguration: Hashable, Sendable {
         configuresApplicationAudioSession: Bool = true,
         allowsBluetoothInput: Bool = true,
         allowsSimultaneousPlayback: Bool = false,
+        enablesVoiceProcessing: Bool = false,
         resilience: AudioCaptureResilienceConfiguration = AudioCaptureResilienceConfiguration()
     ) {
         self.preferredSampleRate = preferredSampleRate
@@ -107,6 +109,7 @@ public struct AudioCaptureConfiguration: Hashable, Sendable {
         self.configuresApplicationAudioSession = configuresApplicationAudioSession
         self.allowsBluetoothInput = allowsBluetoothInput
         self.allowsSimultaneousPlayback = allowsSimultaneousPlayback
+        self.enablesVoiceProcessing = enablesVoiceProcessing
         self.resilience = resilience
     }
 }

@@ -366,6 +366,7 @@ private struct CLSSmokeRootView: View {
     @AppStorage("CLSSmoke.vadSensitivity") private var vadSensitivityStorageValue = CLSSmokeVADSensitivity.medium.rawValue
     @AppStorage("CLSSmoke.streamingSpeed") private var streamingSpeedStorageValue = CLSSmokeStreamingSpeed.balanced.rawValue
     @AppStorage("CLSSmoke.liveInput") private var liveInputStorageValue = CLSSmokeLiveInput.microphone.rawValue
+    @AppStorage("CLSSmoke.enableMeetingVoiceProcessing") private var enableMeetingVoiceProcessing = true
     @AppStorage("CLSSmoke.recordLiveAudio") private var recordLiveAudio = false
     @AppStorage("CLSSmoke.useLiveDiarization") private var useLiveDiarization = false
     @AppStorage("CLSSmoke.useFileDiarization") private var useFileDiarization = false
@@ -392,6 +393,8 @@ private struct CLSSmokeRootView: View {
     @State private var isListening = false
     @State private var activeListeningInput: CLSSmokeLiveInput?
     @State private var audioInputMonitorStore = AudioInputMonitorStore()
+    @State private var meetingMicrophoneMonitorStore = AudioInputMonitorStore()
+    @State private var meetingSystemAudioMonitorStore = AudioInputMonitorStore()
     @State private var captureSession: (any AudioCapturing)?
     @State private var transcriptionTask: Task<Void, Never>?
     @State private var activeSessionID: UUID?
@@ -797,7 +800,7 @@ private struct CLSSmokeRootView: View {
 #if os(macOS)
         return input
 #else
-        return input == .systemAudio ? .microphone : input
+        return input.requiresSystemAudio ? .microphone : input
 #endif
     }
 
@@ -871,7 +874,7 @@ private struct CLSSmokeRootView: View {
             get: { selectedLiveInput },
             set: { newValue in
                 let previous = selectedLiveInput
-                guard newValue != .systemAudio || systemAudioInputIsAvailable else {
+                guard !newValue.requiresSystemAudio || systemAudioInputIsAvailable else {
                     return
                 }
                 liveInputStorageValue = newValue.rawValue
@@ -898,7 +901,7 @@ private struct CLSSmokeRootView: View {
     }
 
     private var isSelectedLiveInputUnavailable: Bool {
-        selectedLiveInput == .systemAudio && !systemAudioInputIsAvailable
+        selectedLiveInput.requiresSystemAudio && !systemAudioInputIsAvailable
     }
 
     private var systemAudioInputIsAvailable: Bool {
@@ -970,17 +973,21 @@ private struct CLSSmokeRootView: View {
         if isListening {
             switch input {
             case .microphone:
-                return "Speak into your microphone, or switch to System Audio above for desktop playback."
+                return "Speak into your microphone, or switch to System Audio or Meeting above."
             case .systemAudio:
-                return "Captures audio playing from apps and videos — your microphone is off. Switch to Microphone above to transcribe your voice."
+                return "Captures audio playing from apps and videos — your microphone is off. Switch to Meeting above to capture both sides."
+            case .meeting:
+                return "Captures both your microphone and desktop playback audio simultaneously."
             }
         }
         if visibleTranscriptSnapshot.processedDuration != nil {
             switch input {
             case .systemAudio:
-                return "System Audio only captures desktop playback (apps and videos), not your microphone. Play desktop audio or switch to Microphone above, then press Start Listening."
+                return "System Audio only captures desktop playback (apps and videos), not your microphone. Switch to Meeting or Microphone above, then press Start Listening."
             case .microphone:
-                return "Check your microphone input or switch to System Audio above for desktop playback, then press Start Listening."
+                return "Check your microphone input or switch to System Audio / Meeting above, then press Start Listening."
+            case .meeting:
+                return "Check your microphone and desktop playback levels, then press Start Listening."
             }
         }
         switch input {
@@ -988,6 +995,8 @@ private struct CLSSmokeRootView: View {
             return "Captures desktop playback audio (apps and videos). Press Start Listening to begin."
         case .microphone:
             return "Captures your microphone. Press Start Listening to begin."
+        case .meeting:
+            return "Captures both your microphone and desktop playback audio for calls and meetings. Press Start Listening to begin."
         }
     }
 
@@ -1074,12 +1083,12 @@ private struct CLSSmokeRootView: View {
                         ForEach(CLSSmokeLiveInput.allCases) { input in
                             Text(input.displayName)
                                 .tag(input)
-                                .disabled(input == .systemAudio && !systemAudioInputIsAvailable)
+                                .disabled(input.requiresSystemAudio && !systemAudioInputIsAvailable)
                         }
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .frame(width: 280)
                     .disabled(isStarting || isFileTranscribing)
                 }
 
@@ -1109,6 +1118,8 @@ private struct CLSSmokeRootView: View {
 
             CLSSmokeLiveAudioMonitorSection(
                 store: audioInputMonitorStore,
+                meetingMicStore: meetingMicrophoneMonitorStore,
+                meetingSystemStore: meetingSystemAudioMonitorStore,
                 input: activeListeningInput ?? selectedLiveInput,
                 isActive: isListening || isStarting,
                 isListening: isListening,
@@ -1140,7 +1151,7 @@ private struct CLSSmokeRootView: View {
             }
 
             if isSelectedLiveInputUnavailable {
-                Text("System audio input requires macOS 15 or newer.")
+                Text("\(selectedLiveInput.displayName) input requires macOS 15 or newer.")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
@@ -1202,13 +1213,25 @@ private struct CLSSmokeRootView: View {
                     }
                     .controlSize(.small)
                 }
+
+                if systemAudioInputIsAvailable {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Toggle("Echo cancellation (Meeting)", isOn: $enableMeetingVoiceProcessing)
+                            .modifier(CLSSmokePlatformCheckboxToggleStyle())
+                            .disabled(isStarting || isListening || isFileTranscribing)
+                        Text("Reduces speaker bleed into your mic when not wearing headphones. Turn off if Bluetooth headphones switch to call quality.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
 
             Divider()
 
             vadSettings
 
-            if selectedLiveInput == .microphone {
+            if selectedLiveInput.requiresMicrophone {
                 Divider()
                 MicrophonePermissionStatusView(status: microphoneStatus)
             }
@@ -1803,9 +1826,9 @@ private struct CLSSmokeRootView: View {
         let streamingSpeed = selectedStreamingSpeed
         let vadAvailability = vadAvailability(for: selection.transcription)
         let liveInput = liveInputOverride ?? selectedLiveInput
-        guard liveInput != .systemAudio || systemAudioInputIsAvailable else {
+        guard !liveInput.requiresSystemAudio || systemAudioInputIsAvailable else {
             statusTone = .error
-            statusMessage = "System audio input requires macOS 15 or newer."
+            statusMessage = "\(liveInput.displayName) input requires macOS 15 or newer."
             return
         }
         guard vadMode != .enabled || vadAvailability.isAvailable else {
@@ -1830,7 +1853,7 @@ private struct CLSSmokeRootView: View {
         if !preserveTranscript {
             loadedInfo = nil
         }
-        audioInputMonitorStore.reset()
+        resetAudioInputMonitors()
         if preserveTranscript {
             cancelDeferredTranscriptDisplayRefresh()
             liveDiagnostics.archiveCurrentTranscriptForInputSwitch()
@@ -1842,12 +1865,12 @@ private struct CLSSmokeRootView: View {
                 liveDiagnostics.persistedSessionID = sessionID
                 liveDiagnostics.persistedSessionCreatedAt = Date()
             }
-            liveDiagnostics.persistedSourceKind = liveInput == .systemAudio ? .liveSystemAudio : .liveMicrophone
+            liveDiagnostics.persistedSourceKind = liveInput.sessionSourceKind
         } else {
             resetTranscriptDiagnostics()
             liveDiagnostics.persistedSessionID = sessionID
             liveDiagnostics.persistedSessionCreatedAt = Date()
-            liveDiagnostics.persistedSourceKind = liveInput == .systemAudio ? .liveSystemAudio : .liveMicrophone
+            liveDiagnostics.persistedSourceKind = liveInput.sessionSourceKind
         }
         isStarting = true
         isListening = false
@@ -1889,7 +1912,7 @@ private struct CLSSmokeRootView: View {
         liveLoadProgress = nil
         activeListeningInput = nil
         activeRecordingURL = nil
-        audioInputMonitorStore.reset()
+        resetAudioInputMonitors()
 
         if unloadProvider {
             loadedInfo = nil
@@ -1917,7 +1940,7 @@ private struct CLSSmokeRootView: View {
     ) async {
         var recordingContext: CLSSmokeLiveRecordingContext?
         do {
-            if liveInput == .microphone {
+            if liveInput.requiresMicrophone {
                 guard await ensureMicrophoneAccess() else {
                     finishSession(id: id, message: "Microphone access is required to listen.", tone: .error)
                     return
@@ -2151,7 +2174,33 @@ private struct CLSSmokeRootView: View {
 #else
             throw CLSSmokeLiveInputError.systemAudioRequiresMacOS15
 #endif
+        case .meeting:
+#if os(macOS)
+            guard #available(macOS 15.0, *) else {
+                throw CLSSmokeLiveInputError.systemAudioRequiresMacOS15
+            }
+            let micStore = meetingMicrophoneMonitorStore
+            let systemStore = meetingSystemAudioMonitorStore
+            return MeetingAudioCaptureSession(options: MeetingAudioCaptureOptions(
+                enablesMicrophoneVoiceProcessing: enableMeetingVoiceProcessing,
+                excludesCurrentProcessAudio: true,
+                onLevels: { snapshot in
+                    Task { @MainActor in
+                        micStore.record(snapshot.microphone)
+                        systemStore.record(snapshot.systemAudio)
+                    }
+                }
+            ))
+#else
+            throw CLSSmokeLiveInputError.systemAudioRequiresMacOS15
+#endif
         }
+    }
+
+    private func resetAudioInputMonitors() {
+        audioInputMonitorStore.reset()
+        meetingMicrophoneMonitorStore.reset()
+        meetingSystemAudioMonitorStore.reset()
     }
 
     private func makeLiveRecordingContext(
@@ -3713,7 +3762,7 @@ private struct CLSSmokeRootView: View {
         transcriptionTask = nil
         activeSessionID = nil
         activeListeningInput = nil
-        audioInputMonitorStore.reset()
+        resetAudioInputMonitors()
         isStarting = false
         isListening = false
         liveLoadProgress = nil
@@ -3782,6 +3831,8 @@ private struct CLSSmokeLiveRecordingContext {
 
 private struct CLSSmokeLiveAudioMonitorSection: View {
     let store: AudioInputMonitorStore
+    let meetingMicStore: AudioInputMonitorStore
+    let meetingSystemStore: AudioInputMonitorStore
     let input: CLSSmokeLiveInput
     let isActive: Bool
     let isListening: Bool
@@ -3789,16 +3840,37 @@ private struct CLSSmokeLiveAudioMonitorSection: View {
     let onSwitchInput: (CLSSmokeLiveInput) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            AudioInputLevelMeterView(
-                sourceLabel: input.displayName,
-                systemImageName: input.systemImageName,
-                displayLevel: store.displayLevel,
-                isSustainedSilence: store.isSustainedSilence,
-                hasReceivedLevel: store.hasReceivedLevel,
-                isClipping: store.isClipping,
-                isActive: isActive
-            )
+        VStack(alignment: .leading, spacing: 6) {
+            if input == .meeting {
+                AudioInputLevelMeterView(
+                    sourceLabel: "Microphone",
+                    systemImageName: CLSSmokeLiveInput.microphone.systemImageName,
+                    displayLevel: meetingMicStore.displayLevel,
+                    isSustainedSilence: meetingMicStore.isSustainedSilence && store.isSustainedSilence,
+                    hasReceivedLevel: meetingMicStore.hasReceivedLevel,
+                    isClipping: meetingMicStore.isClipping,
+                    isActive: isActive
+                )
+                AudioInputLevelMeterView(
+                    sourceLabel: "System Audio",
+                    systemImageName: CLSSmokeLiveInput.systemAudio.systemImageName,
+                    displayLevel: meetingSystemStore.displayLevel,
+                    isSustainedSilence: meetingSystemStore.isSustainedSilence && store.isSustainedSilence,
+                    hasReceivedLevel: meetingSystemStore.hasReceivedLevel,
+                    isClipping: meetingSystemStore.isClipping,
+                    isActive: isActive
+                )
+            } else {
+                AudioInputLevelMeterView(
+                    sourceLabel: input.displayName,
+                    systemImageName: input.systemImageName,
+                    displayLevel: store.displayLevel,
+                    isSustainedSilence: store.isSustainedSilence,
+                    hasReceivedLevel: store.hasReceivedLevel,
+                    isClipping: store.isClipping,
+                    isActive: isActive
+                )
+            }
 
             if isListening && store.isSustainedSilence {
                 let silentSeconds = max(1, store.silentSeconds)
@@ -3807,10 +3879,10 @@ private struct CLSSmokeLiveAudioMonitorSection: View {
                     AudioInputSilenceWarningBanner(
                         title: "System Audio is silent",
                         message: "No desktop playback audio detected for \(silentSeconds)s. Speaking into your microphone?",
-                        actionTitle: "Switch to Microphone",
-                        actionSystemImageName: CLSSmokeLiveInput.microphone.systemImageName,
+                        actionTitle: "Switch to Meeting",
+                        actionSystemImageName: CLSSmokeLiveInput.meeting.systemImageName,
                         action: {
-                            onSwitchInput(.microphone)
+                            onSwitchInput(.meeting)
                         }
                     )
                 case .microphone:
@@ -3822,6 +3894,11 @@ private struct CLSSmokeLiveAudioMonitorSection: View {
                         action: systemAudioInputIsAvailable ? {
                             onSwitchInput(.systemAudio)
                         } : nil
+                    )
+                case .meeting:
+                    AudioInputSilenceWarningBanner(
+                        title: "Meeting audio is silent",
+                        message: "Neither Microphone nor System Audio detected for \(silentSeconds)s. Check your mute switch and desktop audio."
                     )
                 }
             }
@@ -3991,10 +4068,11 @@ private enum CLSSmokeStreamingSpeed: String, CaseIterable, Identifiable {
 private enum CLSSmokeLiveInput: String, CaseIterable, Identifiable {
     case microphone
     case systemAudio
+    case meeting
 
     static var allCases: [CLSSmokeLiveInput] {
 #if os(macOS)
-        return [.microphone, .systemAudio]
+        return [.microphone, .systemAudio, .meeting]
 #else
         return [.microphone]
 #endif
@@ -4002,12 +4080,33 @@ private enum CLSSmokeLiveInput: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    var requiresSystemAudio: Bool {
+        self == .systemAudio || self == .meeting
+    }
+
+    var requiresMicrophone: Bool {
+        self == .microphone || self == .meeting
+    }
+
+    var sessionSourceKind: SpeechSessionSourceKind {
+        switch self {
+        case .microphone:
+            return .liveMicrophone
+        case .systemAudio:
+            return .liveSystemAudio
+        case .meeting:
+            return .liveMeeting
+        }
+    }
+
     var displayName: String {
         switch self {
         case .microphone:
             return "Microphone"
         case .systemAudio:
             return "System Audio"
+        case .meeting:
+            return "Meeting"
         }
     }
 
@@ -4017,6 +4116,8 @@ private enum CLSSmokeLiveInput: String, CaseIterable, Identifiable {
             return "mic.fill"
         case .systemAudio:
             return "speaker.wave.2.fill"
+        case .meeting:
+            return "person.2.wave.2.fill"
         }
     }
 
@@ -4026,6 +4127,8 @@ private enum CLSSmokeLiveInput: String, CaseIterable, Identifiable {
             return "Listening to Microphone..."
         case .systemAudio:
             return "Listening to System Audio (desktop playback)..."
+        case .meeting:
+            return "Listening to Meeting (Microphone + System Audio)..."
         }
     }
 
@@ -4035,6 +4138,8 @@ private enum CLSSmokeLiveInput: String, CaseIterable, Identifiable {
             return "the microphone"
         case .systemAudio:
             return "system audio"
+        case .meeting:
+            return "microphone + system audio"
         }
     }
 
@@ -4048,6 +4153,8 @@ private enum CLSSmokeLiveInput: String, CaseIterable, Identifiable {
             return "microphone"
         case .systemAudio:
             return "system-audio"
+        case .meeting:
+            return "meeting"
         }
     }
 }

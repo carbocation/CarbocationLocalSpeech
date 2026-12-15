@@ -3,6 +3,7 @@ import Foundation
 public enum SpeechSessionSourceKind: String, Codable, Hashable, Sendable, CaseIterable {
     case liveMicrophone
     case liveSystemAudio
+    case liveMeeting
     case file
     case other
 
@@ -12,6 +13,8 @@ public enum SpeechSessionSourceKind: String, Codable, Hashable, Sendable, CaseIt
             return "Microphone"
         case .liveSystemAudio:
             return "System Audio"
+        case .liveMeeting:
+            return "Meeting"
         case .file:
             return "File"
         case .other:
@@ -25,6 +28,8 @@ public enum SpeechSessionSourceKind: String, Codable, Hashable, Sendable, CaseIt
             return "mic.fill"
         case .liveSystemAudio:
             return "speaker.wave.2.fill"
+        case .liveMeeting:
+            return "person.2.wave.2.fill"
         case .file:
             return "doc.text.fill"
         case .other:

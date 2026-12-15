@@ -1461,6 +1461,15 @@ public final class AVAudioEngineCaptureSession: AudioCapturing, @unchecked Senda
         let timing = resources.timing
         let audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
+        if configuration.enablesVoiceProcessing {
+            do {
+                try inputNode.setVoiceProcessingEnabled(true)
+            } catch {
+                audioCaptureLog.warning(
+                    "Voice processing could not be enabled; falling back to standard input capture: \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
         let format = inputNode.outputFormat(forBus: 0)
         guard format.sampleRate.isFinite,
               format.sampleRate > 0,
