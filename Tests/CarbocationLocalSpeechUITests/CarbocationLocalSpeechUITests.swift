@@ -897,5 +897,45 @@ final class CarbocationLocalSpeechUITests: XCTestCase {
         )
         tracker.handleGeometryChange(from: moreTextWhileScrolledUp, to: snappedBack)
         XCTAssertTrue(tracker.isPinnedToBottom)
+
+        // Banner/drawer appearing above or below shrinks containerHeight while pinned ->
+        // must stay pinned and ask caller to re-anchor to bottom instead of unsticking!
+        let bannerAppeared = TranscriptAutoScrollTracker.GeometrySnapshot(
+            offsetY: 540,
+            contentHeight: 1_060,
+            containerHeight: 440
+        )
+        let shouldResnap = tracker.handleGeometryChange(from: snappedBack, to: bannerAppeared)
+        XCTAssertTrue(tracker.isPinnedToBottom)
+        XCTAssertTrue(shouldResnap)
+
+        // If user is already scrolled up, shrinking containerHeight must NOT force-pin them back down.
+        let scrolledUpBeforeBanner = TranscriptAutoScrollTracker.GeometrySnapshot(
+            offsetY: 200,
+            contentHeight: 1_060,
+            containerHeight: 500
+        )
+        tracker.handleGeometryChange(from: snappedBack, to: scrolledUpBeforeBanner)
+        XCTAssertFalse(tracker.isPinnedToBottom)
+        let bannerWhileScrolledUp = TranscriptAutoScrollTracker.GeometrySnapshot(
+            offsetY: 200,
+            contentHeight: 1_060,
+            containerHeight: 440
+        )
+        let resnapWhileScrolledUp = tracker.handleGeometryChange(from: scrolledUpBeforeBanner, to: bannerWhileScrolledUp)
+        XCTAssertFalse(tracker.isPinnedToBottom)
+        XCTAssertFalse(resnapWhileScrolledUp)
+
+        // Clicking "Jump to bottom" animates offsetY downward across intermediate frames ->
+        // must stay pinned mid-animation rather than flickering back to unpinned.
+        tracker.snapToBottom()
+        let midJumpToBottom = TranscriptAutoScrollTracker.GeometrySnapshot(
+            offsetY: 360,
+            contentHeight: 1_060,
+            containerHeight: 440
+        )
+        let resnapMidJump = tracker.handleGeometryChange(from: bannerWhileScrolledUp, to: midJumpToBottom)
+        XCTAssertTrue(tracker.isPinnedToBottom)
+        XCTAssertFalse(resnapMidJump)
     }
 }

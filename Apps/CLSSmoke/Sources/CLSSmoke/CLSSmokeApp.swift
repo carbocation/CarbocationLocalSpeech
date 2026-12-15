@@ -1123,6 +1123,7 @@ private struct CLSSmokeRootView: View {
                 input: activeListeningInput ?? selectedLiveInput,
                 isActive: isListening || isStarting,
                 isListening: isListening,
+                hasTranscriptText: visibleTranscriptSnapshot.hasTranscriptText,
                 systemAudioInputIsAvailable: systemAudioInputIsAvailable,
                 onSwitchInput: { targetInput in
                     switchLiveInputAndRestart(to: targetInput)
@@ -3836,8 +3837,18 @@ private struct CLSSmokeLiveAudioMonitorSection: View {
     let input: CLSSmokeLiveInput
     let isActive: Bool
     let isListening: Bool
+    let hasTranscriptText: Bool
     let systemAudioInputIsAvailable: Bool
     let onSwitchInput: (CLSSmokeLiveInput) -> Void
+
+    private var silenceWarningThresholdSeconds: Int {
+        switch input {
+        case .meeting:
+            return hasTranscriptText ? 15 : 8
+        case .microphone, .systemAudio:
+            return hasTranscriptText ? 12 : 3
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -3872,7 +3883,7 @@ private struct CLSSmokeLiveAudioMonitorSection: View {
                 )
             }
 
-            if isListening && store.isSustainedSilence {
+            if isListening && store.isSustainedSilence && store.silentSeconds >= silenceWarningThresholdSeconds {
                 let silentSeconds = max(1, store.silentSeconds)
                 switch input {
                 case .systemAudio:

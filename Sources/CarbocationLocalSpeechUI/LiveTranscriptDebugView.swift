@@ -680,7 +680,17 @@ public struct LiveTranscriptDebugView: View {
                         })
                     }
                     .modifier(TranscriptScrollPositionObserver { oldGeometry, newGeometry in
-                        autoScrollTracker.handleGeometryChange(from: oldGeometry, to: newGeometry)
+                        let shouldResnap = autoScrollTracker.handleGeometryChange(
+                            from: oldGeometry,
+                            to: newGeometry
+                        )
+                        if shouldResnap && snapshot.hasTranscriptText {
+                            proxy.scrollTo("transcript-bottom-anchor", anchor: .bottom)
+                            DispatchQueue.main.async {
+                                guard autoScrollTracker.isPinnedToBottom else { return }
+                                proxy.scrollTo("transcript-bottom-anchor", anchor: .bottom)
+                            }
+                        }
                     })
                     .onChange(of: scrollToken) {
                         guard autoScrollTracker.isPinnedToBottom else { return }
@@ -891,31 +901,48 @@ struct TranscriptAutoScrollTracker: Equatable {
     var isPinnedToBottom = true
     var bottomSnapThreshold: CGFloat = 36
 
+    /// Updates pinned state from a scroll geometry change and returns `true` when the
+    /// viewport shrank or content grew while pinned so the caller should re-anchor to bottom.
+    @discardableResult
     mutating func handleGeometryChange(
         from oldValue: GeometrySnapshot,
         to newValue: GeometrySnapshot
-    ) {
+    ) -> Bool {
         if newValue.maxOffsetY <= 1 {
             isPinnedToBottom = true
-            return
+            return false
         }
 
         if newValue.distanceFromBottom <= bottomSnapThreshold {
             isPinnedToBottom = true
-            return
+            return false
         }
 
-        // User actively scrolled upward — immediately release follow-tail even if new text arrived simultaneously.
+        // User actively scrolled upward — immediately release follow-tail even if layout changed simultaneously.
         if newValue.offsetY < oldValue.offsetY - 1.5 {
             isPinnedToBottom = false
-            return
+            return false
         }
 
-        // Only keep pinned across a single frame where new content grew height before programmatic scroll catches up.
+        // Keep pinned when new transcript text grows content height OR when a header banner,
+        // rename bar, log drawer, or window resize shrinks the viewport height while pinned.
         let contentGrew = newValue.contentHeight > oldValue.contentHeight + 0.5
-        if !contentGrew {
+        let viewportShrank = newValue.containerHeight < oldValue.containerHeight - 0.5
+        if isPinnedToBottom && (contentGrew || viewportShrank) {
+            return true
+        }
+
+        // Programmatic scroll (e.g. "Jump to bottom" animation or resnap) moving downward
+        // toward the bottom should stay pinned until it lands within `bottomSnapThreshold`.
+        let scrollingDown = newValue.offsetY > oldValue.offsetY + 0.5
+        if isPinnedToBottom && scrollingDown {
+            return false
+        }
+
+        if !contentGrew && !viewportShrank {
             isPinnedToBottom = false
         }
+        return false
     }
 
     mutating func snapToBottom() {
