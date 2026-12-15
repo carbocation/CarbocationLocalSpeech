@@ -451,6 +451,7 @@ public struct LiveTranscriptDebugView: View {
     @State private var recentlyCopiedTranscript = false
     @State private var editingSpeaker: SpeakerID?
     @State private var showSpeakerDirectory = false
+    @State private var autoScrollTracker = TranscriptAutoScrollTracker()
     private let liveEventLineLimit = 50
     private let eventStreamDrawerHeight: CGFloat = 190
 
@@ -644,40 +645,75 @@ public struct LiveTranscriptDebugView: View {
             }
 
             ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        SpeakerTranscriptTurnsView(
-                            turns: displayedTurns,
-                            volatileText: snapshot.volatileLiveBubbleText(applying: effectiveIdentityMap),
-                            volatileHasAttributedSpeaker: snapshot.volatileHasAttributedSpeaker,
-                            emptyStateMessage: emptyStateMessage,
-                            emptyStateDetail: emptyStateDetail,
-                            highlightedSpeaker: editingSpeaker.map { effectiveIdentityMap.canonicalID(for: $0) },
-                            onSelectSpeaker: speakerIdentityMap == nil ? nil : { speaker in
-                                let canonical = effectiveIdentityMap.canonicalID(for: speaker)
-                                if editingSpeaker.map({ effectiveIdentityMap.canonicalID(for: $0) }) == canonical {
-                                    editingSpeaker = nil
-                                } else {
-                                    editingSpeaker = canonical
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            SpeakerTranscriptTurnsView(
+                                turns: displayedTurns,
+                                volatileText: snapshot.volatileLiveBubbleText(applying: effectiveIdentityMap),
+                                volatileHasAttributedSpeaker: snapshot.volatileHasAttributedSpeaker,
+                                emptyStateMessage: emptyStateMessage,
+                                emptyStateDetail: emptyStateDetail,
+                                highlightedSpeaker: editingSpeaker.map { effectiveIdentityMap.canonicalID(for: $0) },
+                                onSelectSpeaker: speakerIdentityMap == nil ? nil : { speaker in
+                                    let canonical = effectiveIdentityMap.canonicalID(for: speaker)
+                                    if editingSpeaker.map({ effectiveIdentityMap.canonicalID(for: $0) }) == canonical {
+                                        editingSpeaker = nil
+                                    } else {
+                                        editingSpeaker = canonical
+                                    }
                                 }
-                            }
-                        )
-                        .padding(.horizontal, 24)
-                        .padding(.top, 18)
-                        .padding(.bottom, 12)
+                            )
+                            .padding(.horizontal, 24)
+                            .padding(.top, 18)
+                            .padding(.bottom, 12)
 
-                        Color.clear
-                            .frame(height: 16)
-                            .id("transcript-bottom-anchor")
+                            Color.clear
+                                .frame(height: 16)
+                                .id("transcript-bottom-anchor")
+                        }
+                        .modifier(TranscriptContentHeightObserver(
+                            enabled: snapshot.hasTranscriptText && autoScrollTracker.isPinnedToBottom
+                        ) {
+                            guard autoScrollTracker.isPinnedToBottom else { return }
+                            proxy.scrollTo("transcript-bottom-anchor", anchor: .bottom)
+                        })
                     }
-                    .modifier(TranscriptContentHeightObserver(enabled: snapshot.hasTranscriptText) {
-                        proxy.scrollTo("transcript-bottom-anchor", anchor: .bottom)
+                    .modifier(TranscriptScrollPositionObserver { oldGeometry, newGeometry in
+                        autoScrollTracker.handleGeometryChange(from: oldGeometry, to: newGeometry)
                     })
-                }
-                .onChange(of: scrollToken) {
-                    proxy.scrollTo("transcript-bottom-anchor", anchor: .bottom)
-                    DispatchQueue.main.async {
+                    .onChange(of: scrollToken) {
+                        guard autoScrollTracker.isPinnedToBottom else { return }
                         proxy.scrollTo("transcript-bottom-anchor", anchor: .bottom)
+                        DispatchQueue.main.async {
+                            guard autoScrollTracker.isPinnedToBottom else { return }
+                            proxy.scrollTo("transcript-bottom-anchor", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: snapshot.hasTranscriptText) { _, hasText in
+                        if !hasText {
+                            autoScrollTracker.resetForNewSession()
+                        }
+                    }
+
+                    if !autoScrollTracker.isPinnedToBottom && snapshot.hasTranscriptText {
+                        Button {
+                            autoScrollTracker.snapToBottom()
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                proxy.scrollTo("transcript-bottom-anchor", anchor: .bottom)
+                            }
+                        } label: {
+                            Label("Jump to bottom", systemImage: "arrow.down")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .shadow(color: Color.black.opacity(0.22), radius: 6, y: 2)
+                        .padding(.trailing, 18)
+                        .padding(.bottom, 14)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
                 }
             }
@@ -834,6 +870,80 @@ public struct LiveTranscriptDebugView: View {
 
     private static func format(_ value: Double) -> String {
         String(format: "%.2f", value)
+    }
+}
+
+struct TranscriptAutoScrollTracker: Equatable {
+    struct GeometrySnapshot: Equatable {
+        var offsetY: CGFloat
+        var contentHeight: CGFloat
+        var containerHeight: CGFloat
+
+        var maxOffsetY: CGFloat {
+            max(0, contentHeight - containerHeight)
+        }
+
+        var distanceFromBottom: CGFloat {
+            max(0, maxOffsetY - offsetY)
+        }
+    }
+
+    var isPinnedToBottom = true
+    var bottomSnapThreshold: CGFloat = 36
+
+    mutating func handleGeometryChange(
+        from oldValue: GeometrySnapshot,
+        to newValue: GeometrySnapshot
+    ) {
+        if newValue.maxOffsetY <= 1 {
+            isPinnedToBottom = true
+            return
+        }
+
+        if newValue.distanceFromBottom <= bottomSnapThreshold {
+            isPinnedToBottom = true
+            return
+        }
+
+        // User actively scrolled upward — immediately release follow-tail even if new text arrived simultaneously.
+        if newValue.offsetY < oldValue.offsetY - 1.5 {
+            isPinnedToBottom = false
+            return
+        }
+
+        // Only keep pinned across a single frame where new content grew height before programmatic scroll catches up.
+        let contentGrew = newValue.contentHeight > oldValue.contentHeight + 0.5
+        if !contentGrew {
+            isPinnedToBottom = false
+        }
+    }
+
+    mutating func snapToBottom() {
+        isPinnedToBottom = true
+    }
+
+    mutating func resetForNewSession() {
+        isPinnedToBottom = true
+    }
+}
+
+private struct TranscriptScrollPositionObserver: ViewModifier {
+    var onGeometryChanged: (TranscriptAutoScrollTracker.GeometrySnapshot, TranscriptAutoScrollTracker.GeometrySnapshot) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, iOS 18.0, *) {
+            content.onScrollGeometryChange(for: TranscriptAutoScrollTracker.GeometrySnapshot.self) { geometry in
+                TranscriptAutoScrollTracker.GeometrySnapshot(
+                    offsetY: geometry.visibleRect.minY,
+                    contentHeight: geometry.contentSize.height,
+                    containerHeight: geometry.visibleRect.height
+                )
+            } action: { oldValue, newValue in
+                onGeometryChanged(oldValue, newValue)
+            }
+        } else {
+            content
+        }
     }
 }
 

@@ -852,4 +852,50 @@ final class CarbocationLocalSpeechUITests: XCTestCase {
         XCTAssertEqual(unmergedTurns[3].speaker, speaker2)
         XCTAssertEqual(unmergedTurns[3].speakerLabel, "Speaker 2")
     }
+
+    func testTranscriptAutoScrollTrackerUnpinsOnUserScrollUpAndResnapsAtBottom() {
+        var tracker = TranscriptAutoScrollTracker()
+        XCTAssertTrue(tracker.isPinnedToBottom)
+
+        // New text grows content height while already pinned at bottom -> stay pinned so programmatic scroll follows.
+        let atBottom = TranscriptAutoScrollTracker.GeometrySnapshot(
+            offsetY: 400,
+            contentHeight: 900,
+            containerHeight: 500
+        )
+        let afterNewTextBeforeScroll = TranscriptAutoScrollTracker.GeometrySnapshot(
+            offsetY: 400,
+            contentHeight: 960,
+            containerHeight: 500
+        )
+        tracker.handleGeometryChange(from: atBottom, to: afterNewTextBeforeScroll)
+        XCTAssertTrue(tracker.isPinnedToBottom)
+
+        // User scrolls up -> immediately unpins even if content grows on the same frame.
+        let scrolledUp = TranscriptAutoScrollTracker.GeometrySnapshot(
+            offsetY: 320,
+            contentHeight: 980,
+            containerHeight: 500
+        )
+        tracker.handleGeometryChange(from: afterNewTextBeforeScroll, to: scrolledUp)
+        XCTAssertFalse(tracker.isPinnedToBottom)
+
+        // More live text arrives while scrolled up -> remains unpinned.
+        let moreTextWhileScrolledUp = TranscriptAutoScrollTracker.GeometrySnapshot(
+            offsetY: 320,
+            contentHeight: 1_060,
+            containerHeight: 500
+        )
+        tracker.handleGeometryChange(from: scrolledUp, to: moreTextWhileScrolledUp)
+        XCTAssertFalse(tracker.isPinnedToBottom)
+
+        // User scrolls down close to bottom (within 36pt threshold) -> snaps back to pinned.
+        let snappedBack = TranscriptAutoScrollTracker.GeometrySnapshot(
+            offsetY: 540,
+            contentHeight: 1_060,
+            containerHeight: 500
+        )
+        tracker.handleGeometryChange(from: moreTextWhileScrolledUp, to: snappedBack)
+        XCTAssertTrue(tracker.isPinnedToBottom)
+    }
 }
